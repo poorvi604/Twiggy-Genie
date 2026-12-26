@@ -1,0 +1,31 @@
+{
+  "name": "twiggy-genie",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Twiggy Genie - Order Food from Any AI Assistant over MCP",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "build:shared": "npm run build --workspace=@twiggy/shared",
+    "test": "npm run test --workspaces --if-present && npm run test:eval",
+    "test:shared": "npm run test --workspace=@twiggy/shared",
+    "test:eval": "vitest run scripts/eval/assertions.test.ts",
+    "eval:3": "tsx --env-file=apps/web/.env.local scripts/eval/run-eval.ts --limit 3 --delay-ms 6000",
+    "eval:25": "tsx --env-file=apps/web/.env.local scripts/eval/run-eval.ts --limit 25",
+    "eval:all": "tsx --env-file=apps/web/.env.local scripts/eval/run-eval.ts",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "db:validate": "npm run db:validate --workspace=@twiggy/api",
+    "db:generate": "npm run db:generate --workspace=@twiggy/api",
+    "db:migrate": "npm run db:migrate --workspace=@twiggy/api",
+    "db:seed": "npm run db:seed --workspace=@twiggy/api"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

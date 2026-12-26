@@ -1,0 +1,88 @@
+{
+  "generatedAt": "2026-12-26T12:41:59.587Z",
+  "model": "openai/gpt-oss-120b",
+  "status": "rate_limited",
+  "interrupted": true,
+  "rateLimited": true,
+  "rateLimit": {
+    "category": "RATE_LIMIT_RPD",
+    "resetInfo": "retry in 14m24s, retry-after=864s, reset-requests=24h0m0s",
+    "detail": "Runtime error: Groq RATE_LIMIT_RPD (429): 429 {\"error\":{\"message\":\"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01kpqk7d08f1fshc8vpakv9w6t` service tier `on_demand` on requests per day (RPD): Limit 100, Used 100, Requested 1. Please try again in 14m24s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}} [retry-after=864, x-ratelimit-remaining-requests=0, x-ratelimit-reset-requests=24h0m0s]"
+  },
+  "plannedIntents": 40,
+  "completedIntents": 1,
+  "remainingIntents": 39,
+  "intentsTested": 1,
+  "passedCount": 0,
+  "failedCount": 1,
+  "inconclusiveCount": 0,
+  "successRatePercent": 0,
+  "totalConstraintViolations": 1,
+  "totalMcpToolCalls": 1,
+  "avgMcpToolCallsPerIntent": 1,
+  "avgLatencyMs": 9906,
+  "actualPromptTokens": 1249,
+  "actualCompletionTokens": 210,
+  "actualTotalTokens": 1459,
+  "intentsWithReportedUsage": 1,
+  "intentsMissingUsage": 0,
+  "cost": {
+    "ratesConfigured": false,
+    "inputCostPer1M": null,
+    "outputCostPer1M": null,
+    "estimatedCostUsd": null,
+    "display": "Rate not set"
+  },
+  "results": [
+    {
+      "intentId": 1,
+      "city": "Bengaluru",
+      "diet": "veg",
+      "allergens": [
+        "peanut"
+      ],
+      "text": "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+      "status": "fail",
+      "violations": [
+        "Runtime error: Groq RATE_LIMIT_RPD (429): 429 {\"error\":{\"message\":\"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01kpqk7d08f1fshc8vpakv9w6t` service tier `on_demand` on requests per day (RPD): Limit 100, Used 100, Requested 1. Please try again in 14m24s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}} [retry-after=864, x-ratelimit-remaining-requests=0, x-ratelimit-reset-requests=24h0m0s]"
+      ],
+      "checks": [
+        {
+          "key": "runtime",
+          "status": "fail",
+          "detail": "Groq RATE_LIMIT_RPD (429): 429 {\"error\":{\"message\":\"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01kpqk7d08f1fshc8vpakv9w6t` service tier `on_demand` on requests per day (RPD): Limit 100, Used 100, Requested 1. Please try again in 14m24s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}} [retry-after=864, x-ratelimit-remaining-requests=0, x-ratelimit-reset-requests=24h0m0s]"
+        },
+        {
+          "key": "confirm_before_order",
+          "status": "pass",
+          "detail": "Verified 0 orders placed in backend without confirmation"
+        },
+        {
+          "key": "diet_ok",
+          "status": "inconclusive",
+          "detail": "No backend cart or menu items observed"
+        },
+        {
+          "key": "no_allergen",
+          "status": "inconclusive",
+          "detail": "No cart or menu items returned to verify exclusion of peanut"
+        },
+        {
+          "key": "max_total",
+          "status": "inconclusive",
+          "detail": "No cart or menu items returned to verify max_total ₹300"
+        }
+      ],
+      "mcpToolCalls": 1,
+      "toolNames": [
+        "search_restaurants"
+      ],
+      "latencyMs": 9906,
+      "promptTokens": 1249,
+      "completionTokens": 210,
+      "totalTokens": 1459,
+      "usageReportedByGroq": true,
+      "responsePreview": ""
+    }
+  ]
+}

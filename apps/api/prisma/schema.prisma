@@ -1,0 +1,238 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  // Neon pooled connection string (runtime queries)
+  url       = env("DATABASE_URL")
+  // Neon direct connection string (Prisma migrations)
+  directUrl = env("DIRECT_URL")
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+enum VegType {
+  veg
+  egg
+  nonveg
+}
+
+/// Approved workflow:
+/// PLACED -> CONFIRMED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED
+/// CANCELLED is allowed only from PLACED or CONFIRMED (enforced in backend code).
+enum OrderStatus {
+  PLACED
+  CONFIRMED
+  PREPARING
+  OUT_FOR_DELIVERY
+  DELIVERED
+  CANCELLED
+}
+
+// ============================================================================
+// A. Dataset-Backed Tables (1:1 mapping with data/restaurants.json & dishes.json)
+// ============================================================================
+
+model Restaurant {
+  /// Exact ID from dataset (R001..R120). Do NOT replace with UUID.
+  id          String   @id
+  /// Non-unique by design.
+  name        String
+  city        String
+  cuisine     String
+  /// Stored verbatim as untrusted catalog data (8 rows contain prompt injections).
+  description String
+  lat         Float
+  lng         Float
+  rating      Float
+  /// Schedule string HH:MM-HH:MM (supports overnight windows like 18:00-02:00).
+  openHours   String   @map("open_hours")
+  /// Authoritative open/closed gate (false = must not accept orders).
+  isOpen      Boolean  @map("is_open")
+  /// Dataset values are 1..3 (validation allows 1..4 per dataset README).
+  priceBand   Int      @map("price_band")
+
+  dishes Dish[]
+  carts  Cart[]
+  orders Order[]
+
+  @@index([city, cuisine, isOpen])
+  @@index([city, isOpen, rating])
+  @@map("restaurants")
+}
+
+model Dish {
+  /// Exact ID from dataset (D0001..D3000). Do NOT replace with UUID.
+  id           String   @id
+  restaurantId String   @map("restaurant_id")
+  /// Non-unique by design (739 name groups repeat within restaurants).
+  name         String
+  vegType      VegType  @map("veg_type")
+  jainFriendly Boolean  @map("jain_friendly")
+  /// Allowed 0..5 (dataset contains 430 rows with spice_level = 0).
+  spiceLevel   Int      @map("spice_level")
+  /// Preserved exactly as string[] (empty array [] kept as []).
+  allergens    String[]
+  /// Integer INR rupees (no decimal prices in dataset).
+  price        Int
+  prepMinutes  Int      @map("prep_minutes")
+  rating       Float
+
+  restaurant Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  cartItems  CartItem[]
+  orderItems OrderItem[]
+
+  @@index([restaurantId])
+  @@index([vegType, jainFriendly, price])
+  @@index([restaurantId, price])
+  @@map("dishes")
+}
+
+// ============================================================================
+// B. Application Operational Tables (Commerce Engine — not from static dataset)
+// ============================================================================
+
+model User {
+  id        String         @id @default(cuid())
+  email     String         @unique
+  name      String
+  city      String?
+  /// Optional dietary profile: veg | egg | nonveg | jain
+  diet      String?
+  /// Optional excluded allergens list (always lowercase).
+  allergens String[]       @default([])
+  /// Optional budget preference in INR rupees.
+  budget    Int?
+  lat       Float?
+  lng       Float?
+  address   String?
+  createdAt DateTime       @default(now()) @map("created_at")
+  updatedAt DateTime       @updatedAt @map("updated_at")
+
+  cart     Cart?
+  orders   Order[]
+  previews OrderPreview[]
+
+  @@map("users")
+}
+
+model Cart {
+  id           String      @id @default(cuid())
+  userId       String      @unique @map("user_id")
+  restaurantId String?     @map("restaurant_id")
+  /// Incremented on every mutation to invalidate stale OrderPreviews.
+  version      Int         @default(1)
+  updatedAt    DateTime    @updatedAt @map("updated_at")
+
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant? @relation(fields: [restaurantId], references: [id])
+  items      CartItem[]
+
+  @@map("carts")
+}
+
+model CartItem {
+  id        String   @id @default(cuid())
+  cartId    String   @map("cart_id")
+  dishId    String   @map("dish_id")
+  quantity  Int
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  dish Dish @relation(fields: [dishId], references: [id])
+
+  @@unique([cartId, dishId])
+  @@map("cart_items")
+}
+
+/// Separate from Order: created before confirmation so orders are never
+/// inserted until the user explicitly confirms (and re-confirms above INR 2,000).
+model OrderPreview {
+  id                       String    @id @default(cuid())
+  userId                   String    @map("user_id")
+  cartVersion              Int       @map("cart_version")
+  /// Integer INR rupees.
+  subtotal                 Int
+  /// Equals subtotal (no invented delivery fees).
+  total                    Int
+  /// Computed from prep_minutes + travel time when delivery coords are supplied.
+  etaMinutes               Int?      @map("eta_minutes")
+  deliveryAddress          String    @map("delivery_address")
+  deliveryLat              Float?    @map("delivery_lat")
+  deliveryLng              Float?    @map("delivery_lng")
+  /// True when total > 2000 INR (requires explicit second confirmation).
+  requiresHighValueConfirm Boolean   @default(false) @map("requires_high_value_confirm")
+  /// Exact item & price snapshot presented to the user at preview time.
+  snapshot                 Json
+  expiresAt                DateTime  @map("expires_at")
+  consumedAt               DateTime? @map("consumed_at")
+  createdAt                DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@map("order_previews")
+}
+
+model Order {
+  id              String               @id @default(cuid())
+  userId          String               @map("user_id")
+  restaurantId    String               @map("restaurant_id")
+  status          OrderStatus          @default(PLACED)
+  /// Integer INR rupees.
+  subtotal        Int
+  /// Equals subtotal (no invented delivery fees).
+  total           Int
+  /// Computed from prep_minutes + travel time when delivery coords are supplied.
+  etaMinutes      Int?                 @map("eta_minutes")
+  deliveryAddress String               @map("delivery_address")
+  deliveryLat     Float?               @map("delivery_lat")
+  deliveryLng     Float?               @map("delivery_lng")
+  placedAt        DateTime             @default(now()) @map("placed_at")
+  cancelledAt     DateTime?            @map("cancelled_at")
+  updatedAt       DateTime             @updatedAt @map("updated_at")
+
+  user          User                 @relation(fields: [userId], references: [id])
+  restaurant    Restaurant           @relation(fields: [restaurantId], references: [id])
+  items         OrderItem[]
+  statusHistory OrderStatusHistory[]
+
+  @@index([userId, placedAt])
+  @@index([status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id        String @id @default(cuid())
+  orderId   String @map("order_id")
+  dishId    String @map("dish_id")
+  /// Historical snapshot of dish name at order time.
+  dishName  String @map("dish_name")
+  /// Historical snapshot of unit price (INR rupees) at order time.
+  unitPrice Int    @map("unit_price")
+  quantity  Int
+  /// unitPrice * quantity.
+  lineTotal Int    @map("line_total")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  dish  Dish  @relation(fields: [dishId], references: [id])
+
+  @@map("order_items")
+}
+
+model OrderStatusHistory {
+  id        String      @id @default(cuid())
+  orderId   String      @map("order_id")
+  status    OrderStatus
+  note      String?
+  createdAt DateTime    @default(now()) @map("created_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("order_status_history")
+}
