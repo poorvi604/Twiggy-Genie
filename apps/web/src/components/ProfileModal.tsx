@@ -15,6 +15,7 @@ interface ProfileModalProps {
     city?: string | null;
     diet?: "veg" | "jain" | "eggetarian" | "nonveg" | null;
     allergens?: string[];
+    allergiesSkipped?: boolean;
     address?: string | null;
   }) => Promise<boolean>;
 }
@@ -40,6 +41,7 @@ export function ProfileModal({ profile, open, onClose, onSave }: ProfileModalPro
       city: city || null,
       diet: (diet as "veg" | "jain" | "eggetarian" | "nonveg") || null,
       allergens,
+      allergiesSkipped: false,
       address: address.trim().length >= 5 ? address.trim() : null,
     });
     setSaving(false);

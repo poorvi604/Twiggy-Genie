@@ -3,9 +3,13 @@ import { z } from "zod";
 import { attachSessionCookie, commerceFetch, getOrCreateSession, type UserProfile } from "@/lib/session";
 
 const ProfileUpdateSchema = z.object({
-  city: z.string().trim().min(1).max(60).nullable().optional(),
+  name: z.string().trim().min(2).max(100).optional(),
+  phone: z.string().trim().min(10).max(20).optional(),
+  email: z.string().trim().email().max(120).optional(),
+  city: z.enum(["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"]).nullable().optional(),
   diet: z.enum(["veg", "jain", "eggetarian", "egg", "nonveg"]).nullable().optional(),
   allergens: z.array(z.string().trim().min(1)).optional(),
+  allergiesSkipped: z.boolean().optional(),
   budget: z.number().int().positive().max(1_000_000).nullable().optional(),
   address: z.string().trim().min(5).max(300).nullable().optional(),
 });

@@ -5,9 +5,9 @@ import type { RestaurantService } from "./restaurant.service.js";
 export class RestaurantController {
   constructor(private readonly service: RestaurantService) {}
 
-  searchRestaurants: RequestHandler = async (_req, res) => {
+  searchRestaurants: RequestHandler = async (req, res) => {
     const query = res.locals.validatedQuery as ApiRestaurantSearchQuery;
-    const result = await this.service.searchRestaurants(query);
+    const result = await this.service.searchRestaurants(query, req.user);
     res.json({ data: result });
   };
 

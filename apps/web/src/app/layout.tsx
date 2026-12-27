@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Twiggy Genie — Order Food from Any AI Assistant over MCP",
+  title: "Twiggy Genie — Good Food, with a Genie Touch!",
   description:
-    "AI-powered food ordering assistant connected to Twiggy Commerce API and Streamable HTTP MCP Server.",
+    "Discover restaurants, explore menus, and order your favourite food through natural conversations with your AI-powered MCP food assistant.",
 };
 
 export default function RootLayout({
@@ -14,7 +14,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="antialiased selection:bg-orange-200 selection:text-orange-950">
+      <body className="antialiased selection:bg-[#FFF4D9] selection:text-[#064E36]">
         {children}
       </body>
     </html>

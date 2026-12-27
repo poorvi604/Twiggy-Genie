@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { ZodError } from "zod";
 import { getAiProvider } from "@/lib/ai/provider";
 import type { ChatMemory, OrchestratorEvent } from "@/lib/ai/types";
 import { parseChatRequestBody, type ValidatedChatBody } from "@/lib/chat-request";
@@ -7,11 +8,30 @@ import { SESSION_COOKIE_NAME, getOrCreateSession } from "@/lib/session";
 import { getWebEnv } from "@/lib/env";
 
 export async function POST(req: Request) {
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    console.warn("[chat] Invalid JSON request body");
+    return NextResponse.json(
+      { error: { code: "INVALID_JSON", message: "Invalid JSON chat request body" } },
+      { status: 400 }
+    );
+  }
+
   let body: ValidatedChatBody;
   try {
-    const raw = await req.json();
     body = parseChatRequestBody(raw);
-  } catch {
+  } catch (error) {
+    if (error instanceof ZodError) {
+      const safeIssues = error.issues.map((issue) => ({
+        code: issue.code,
+        path: issue.path.join(".") || "root",
+      }));
+      console.warn("[chat] Zod validation failed:", JSON.stringify(safeIssues));
+    } else {
+      console.warn("[chat] Unexpected request validation error");
+    }
     return NextResponse.json(
       { error: { code: "VALIDATION_ERROR", message: "Invalid chat request payload" } },
       { status: 400 }

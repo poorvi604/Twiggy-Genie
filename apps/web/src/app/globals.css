@@ -1,15 +1,23 @@
 @import "tailwindcss";
 
 :root {
-  --brand-primary: #ea580c;
-  --brand-primary-hover: #c2410c;
-  --surface-bg: #faf8f5;
-  --surface-card: #ffffff;
+  --brand-forest: #064E36;
+  --brand-fresh: #16A34A;
+  --brand-orange: #FF7900;
+  --brand-cream: #FFF4D9;
+  --brand-primary: #FF7900;
+  --brand-primary-hover: #E06B00;
+  --surface-bg: #FFFBF2;
+  --surface-card: #FFFFFF;
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 body {
   background-color: var(--surface-bg);
-  color: #1c1917;
+  color: #1C1917;
   font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 

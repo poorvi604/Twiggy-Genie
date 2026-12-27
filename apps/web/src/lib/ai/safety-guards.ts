@@ -1,3 +1,4 @@
+import type { UserProfile } from "../session";
 import type {
   ActiveSearchConstraints,
   CachedDishSummary,
@@ -131,6 +132,11 @@ export function sanitizeMcpToolArgs(
   }
 
   if (toolName === "search_restaurants") {
+    if (typeof cleaned.query === "string") {
+      const sanitizedQuery = sanitizeRestaurantSearchQuery(cleaned.query);
+      if (sanitizedQuery) cleaned.query = sanitizedQuery;
+      else delete cleaned.query;
+    }
     for (const numKey of ["budget", "minRating", "limit"] as const) {
       const val = cleaned[numKey];
       if (val !== undefined && (typeof val !== "number" || !Number.isFinite(val) || val <= 0)) {
@@ -192,6 +198,125 @@ export function isNoRepeatSearchInstruction(text: string): boolean {
   return /\b(do\s+not|don'?t)\s+repeat\b|\bwithout\s+repeating\b|\bno\s+(?:new|fresh|another)\s+(?:restaurant\s+|menu\s+)?search(?:es)?\b|\bdo\s+not\s+search\s+again\b|\buse\s+previous\b|\breuse\s+previous\b/i.test(
     text
   );
+}
+
+/**
+ * Detects continuation requests like "Show me more vegetarian options",
+ * "More options", or "Show me other dishes" so cached restaurants can be reused.
+ */
+export function isShowMoreOptionsRequest(text: string): boolean {
+  return /\b(?:show\s+(?:me\s+)?more|more\s+(?:\w+\s+)?(?:options?|dishes?|restaurants?|items?|choices?)|other\s+(?:\w+\s+)?(?:options?|dishes?|restaurants?|items?)|any\s+more|anything\s+else|next\s+(?:options?|restaurants?))\b/i.test(
+    text
+  );
+}
+
+const RESTAURANT_QUERY_NOISE_WORDS = new Set([
+  "veg",
+  "vegetarian",
+  "nonveg",
+  "non-veg",
+  "jain",
+  "eggetarian",
+  "egg",
+  "spicy",
+  "mild",
+  "hot",
+  "food",
+  "foods",
+  "dish",
+  "dishes",
+  "meal",
+  "meals",
+  "option",
+  "options",
+  "restaurant",
+  "restaurants",
+  "open",
+  "now",
+  "under",
+  "below",
+  "within",
+  "max",
+  "budget",
+  "rs",
+  "inr",
+  "with",
+  "for",
+  "and",
+  "or",
+  "more",
+  "other",
+  "another",
+  "some",
+  "any",
+  "good",
+  "best",
+  "light",
+  "lunch",
+  "dinner",
+  "breakfast",
+  "snacks",
+  "snack",
+]);
+
+/**
+ * Strips generic diet, spice, and price terms from `search_restaurants.query`
+ * (since `search_restaurants.query` only matches restaurant ID/name/cuisine),
+ * while preserving legitimate restaurant names, IDs, and cuisines.
+ */
+export function sanitizeRestaurantSearchQuery(query: string): string | undefined {
+  const withoutPrice = query.replace(/(?:under|below|within|max)\s*(?:₹|rs\.?|inr)?\s*\d+/gi, " ");
+  const kept = withoutPrice
+    .trim()
+    .split(/\s+/)
+    .filter((token) => {
+      const normalized = token.toLowerCase().replace(/[^a-z0-9-]/g, "");
+      if (!normalized) return false;
+      if (/^\d+$/.test(normalized)) return true; // Keep restaurant numbers like "9" or "21"
+      return !RESTAURANT_QUERY_NOISE_WORDS.has(normalized);
+    });
+  const result = kept.join(" ").trim();
+  return result.length > 0 ? result : undefined;
+}
+
+/**
+ * Detects when the user starts a fresh/unrelated search so a one-off temporary
+ * search filter (e.g. a temporary vegetarian search on a nonveg profile) is
+ * not carried into unrelated future searches.
+ */
+export function isNewUnrelatedSearch(
+  text: string,
+  extracted: ActiveSearchConstraints,
+  existing: ActiveSearchConstraints | undefined,
+  savedDiet: UserProfile["diet"]
+): boolean {
+  if (!existing || isNoRepeatSearchInstruction(text)) return false;
+
+  if (
+    /^(?:new|fresh)\s+search\b|\b(?:new|fresh|different|another)\s+(?:food\s+)?search\b|\bstart\s+over\b|\breset\s+(?:search|filters?)\b/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+
+  // Switching to a different city without re-specifying a temporary diet resets stale search filters
+  if (extracted.city && existing.city && extracted.city !== existing.city && !extracted.diet) {
+    return true;
+  }
+
+  // Asking for meat/seafood items when saved profile is nonveg clears a stale temporary veg filter
+  if (
+    savedDiet === "nonveg" &&
+    existing.diet &&
+    existing.diet !== "nonveg" &&
+    !extracted.diet &&
+    /\b(chicken|mutton|fish|prawn|prawns|seafood|lamb|meat|keema)\b/i.test(text)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 const KNOWN_CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"] as const;
@@ -351,21 +476,30 @@ export function compactToolResultForModel(
 
     case "get_menu": {
       const rest = (data.restaurant ?? {}) as Record<string, unknown>;
+      const applied = (data.appliedFilters ?? {}) as Record<string, unknown>;
       const items = Array.isArray(data.items) ? (data.items as Array<Record<string, unknown>>) : [];
-      const compact = items.slice(0, maxItems).map((d) => ({
-        id: d.id,
-        name: d.name,
-        price: d.price,
-        vegType: d.vegType,
-        jainFriendly: d.jainFriendly,
-        spiceLevel: d.spiceLevel,
-        prepMinutes: d.prepMinutes,
-        rating: d.rating,
-        allergens: d.allergens,
-        ...((d.safety as any)?.allergenCheck?.uncertain ? { allergenUncertain: true } : {}),
-      }));
+      const compact = items.slice(0, maxItems).map((d) => {
+        const allergensList = Array.isArray(d.allergens) ? d.allergens.map(String).filter(Boolean) : [];
+        return {
+          id: d.id,
+          name: d.name,
+          price: d.price,
+          vegType: d.vegType,
+          jainFriendly: d.jainFriendly,
+          spiceLevel: d.spiceLevel,
+          prepMinutes: d.prepMinutes,
+          rating: d.rating,
+          allergens: allergensList,
+          dishAllergensLabel:
+            allergensList.length > 0
+              ? `Contains: ${allergensList.join(", ")}`
+              : "Ingredient/allergen info incomplete in catalog (do not assume allergen-free)",
+          ...((d.safety as any)?.allergenCheck?.uncertain ? { allergenUncertain: true } : {}),
+        };
+      });
       return JSON.stringify({
         restaurant: { id: rest.id, name: rest.name, city: rest.city, isOpen: rest.isOpen },
+        customerAllergyState: applied.allergiesUnknown ? "UNKNOWN" : undefined,
         total: data.total ?? items.length,
         showing: compact.length,
         dishes: compact,
@@ -394,12 +528,17 @@ export function compactToolResultForModel(
 
     case "preview_order": {
       const rest = (data.restaurant ?? {}) as Record<string, unknown>;
+      const etaMinutes = (data.eta as any)?.totalEtaMinutes ?? null;
       return JSON.stringify({
         previewId: data.previewId,
         restaurant: { id: rest.id, name: rest.name },
         items: data.items,
         pricing: data.pricing,
-        etaMinutes: (data.eta as any)?.totalEtaMinutes ?? null,
+        etaMinutes,
+        deliveryEtaVerified: etaMinutes !== null,
+        ...(etaMinutes === null
+          ? { deliveryEtaNote: "Delivery time cannot currently be verified (no backend ETA)." }
+          : {}),
         deliveryAddress: data.deliveryAddress,
         requiresConfirmation: data.requiresConfirmation,
         requiresHighValueConfirm: data.requiresHighValueConfirm,
@@ -467,6 +606,10 @@ export function updateMemoryFromToolResult(
 
   if (toolName === "search_restaurants") {
     const rawItems = Array.isArray(data.items) ? (data.items as Array<Record<string, unknown>>) : [];
+    // Never overwrite a valid non-empty restaurant cache with an empty 0-result search
+    if (rawItems.length === 0 && memory.cachedRestaurants && memory.cachedRestaurants.length > 0) {
+      return;
+    }
     const cached: CachedRestaurantSummary[] = rawItems.slice(0, 8).map((r) => ({
       id: String(r.id),
       name: String(r.name),

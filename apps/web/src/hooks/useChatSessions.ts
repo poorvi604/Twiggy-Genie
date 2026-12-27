@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { ChatMemory } from "@/lib/ai/types";
+import { normalizeChatMemory, sanitizeChatHistoryForApi } from "@/lib/chat-request";
 import type { ChatThread, ToolActivityItem, UiMessage } from "@/types/ui";
 
 const STORAGE_KEY = "twiggy_genie_threads_v1";
@@ -110,14 +111,12 @@ export function useChatSessions(options: {
       };
 
       const threadId = activeThread.id;
-      const historyForApi = [...activeThread.messages, userMsg]
-        .filter((m) => m.content.trim().length > 0)
-        .slice(-30)
-        .map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
-      const currentMemory = activeThread.memory;
+      const historyForApi = sanitizeChatHistoryForApi(
+        activeThread.messages,
+        { role: "user", content: userMsg.content },
+        30
+      );
+      const currentMemory = normalizeChatMemory(activeThread.memory);
 
       setThreads((prev) =>
         prev.map((t) =>

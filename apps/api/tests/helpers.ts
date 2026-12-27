@@ -189,6 +189,7 @@ export function createInMemoryPrisma(): PrismaClient {
   const dishMap = new Map(dishes.map((d) => [d.id, d]));
 
   const users = new Map<string, any>();
+  const customerAddresses = new Map<string, any>();
   const carts = new Map<string, any>();
   const cartItems = new Map<string, any>();
   const orderPreviews = new Map<string, any>();
@@ -201,10 +202,13 @@ export function createInMemoryPrisma(): PrismaClient {
   users.set(demoId, {
     id: demoId,
     email: "demo@twiggy-genie.local",
+    phone: null,
+    passwordHash: null,
     name: "Demo User",
     city: null,
     diet: null,
     allergens: [],
+    allergiesUnknown: true,
     budget: null,
     lat: null,
     lng: null,
@@ -282,10 +286,13 @@ export function createInMemoryPrisma(): PrismaClient {
         const user = {
           id: `u_${randomUUID()}`,
           email: data.email,
+          phone: data.phone ?? null,
+          passwordHash: data.passwordHash ?? null,
           name: data.name,
           city: data.city ?? null,
           diet: data.diet ?? null,
           allergens: data.allergens ?? [],
+          allergiesUnknown: data.allergiesUnknown ?? true,
           budget: data.budget ?? null,
           lat: data.lat ?? null,
           lng: data.lng ?? null,
@@ -299,6 +306,7 @@ export function createInMemoryPrisma(): PrismaClient {
       findUnique: async ({ where }: any) => {
         if (where.id) return users.get(where.id) ?? null;
         if (where.email) return [...users.values()].find((u) => u.email === where.email) ?? null;
+        if (where.phone) return [...users.values()].find((u) => u.phone === where.phone) ?? null;
         return null;
       },
       update: async ({ where, data }: any) => {
@@ -307,6 +315,65 @@ export function createInMemoryPrisma(): PrismaClient {
         const updated = { ...user, ...data, updatedAt: new Date() };
         users.set(user.id, updated);
         return { ...updated };
+      },
+    },
+    customerAddress: {
+      count: async ({ where }: any = {}) =>
+        [...customerAddresses.values()].filter((a) => !where?.userId || a.userId === where.userId).length,
+      findMany: async ({ where, orderBy }: any = {}) => {
+        const rows = [...customerAddresses.values()].filter(
+          (a) => !where?.userId || a.userId === where.userId
+        );
+        return applyOrderBy(rows, orderBy);
+      },
+      findFirst: async ({ where, orderBy }: any = {}) => {
+        let rows = [...customerAddresses.values()].filter((a) => {
+          if (where?.id && a.id !== where.id) return false;
+          if (where?.userId && a.userId !== where.userId) return false;
+          return true;
+        });
+        rows = applyOrderBy(rows, orderBy);
+        return rows[0] ? { ...rows[0] } : null;
+      },
+      create: async ({ data }: any) => {
+        const now = new Date();
+        const addr = {
+          id: `addr_${randomUUID()}`,
+          userId: data.userId,
+          label: data.label ?? "Home",
+          addressLine: data.addressLine,
+          city: data.city,
+          lat: data.lat ?? null,
+          lng: data.lng ?? null,
+          isDefault: Boolean(data.isDefault),
+          createdAt: now,
+          updatedAt: now,
+        };
+        customerAddresses.set(addr.id, addr);
+        return { ...addr };
+      },
+      update: async ({ where, data }: any) => {
+        const addr = customerAddresses.get(where.id);
+        if (!addr) throw new Error("Address not found");
+        const updated = { ...addr, ...data, updatedAt: new Date() };
+        customerAddresses.set(addr.id, updated);
+        return { ...updated };
+      },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const [id, addr] of customerAddresses.entries()) {
+          if (where?.userId && addr.userId !== where.userId) continue;
+          if (where?.isDefault !== undefined && addr.isDefault !== where.isDefault) continue;
+          customerAddresses.set(id, { ...addr, ...data, updatedAt: new Date() });
+          count++;
+        }
+        return { count };
+      },
+      delete: async ({ where }: any) => {
+        const addr = customerAddresses.get(where.id);
+        if (!addr) throw new Error("Address not found");
+        customerAddresses.delete(where.id);
+        return { ...addr };
       },
     },
     cart: {

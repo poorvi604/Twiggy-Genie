@@ -1,6 +1,9 @@
 "use client";
 
-import { MessageSquarePlus, Trash2, Sparkles, SlidersHorizontal, MessagesSquare, X } from "lucide-react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { LogOut, MessageSquarePlus, Trash2, SlidersHorizontal, MessagesSquare, X } from "lucide-react";
+import { BrandLogo } from "@/components/BrandLogo";
 import type { UserProfile } from "@/lib/session";
 import type { ChatThread } from "@/types/ui";
 
@@ -27,19 +30,21 @@ export function Sidebar({
   onClearConversation,
   onOpenProfile,
 }: SidebarProps) {
+  const router = useRouter();
+
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    router.push("/login");
+    router.refresh();
+  };
+
   const content = (
     <aside className="flex h-full w-72 flex-col border-r border-stone-200 bg-white">
       {/* Brand header */}
-      <div className="flex items-center justify-between border-b border-stone-100 px-4 py-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-amber-600 text-white shadow-sm">
-            <Sparkles className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-base font-bold tracking-tight text-stone-900">Twiggy Genie</h1>
-            <p className="text-[11px] font-medium text-stone-500">AI Food Ordering · MCP</p>
-          </div>
-        </div>
+      <div className="flex items-center justify-between border-b border-stone-100 px-4 py-3.5">
+        <Link href="/" className="hover:opacity-90" aria-label="Twiggy Genie Home">
+          <BrandLogo variant="primary" showTagline />
+        </Link>
         <button
           type="button"
           onClick={onCloseMobile}
@@ -122,13 +127,46 @@ export function Sidebar({
               {profile?.city ? ` · ${profile.city}` : ""}
             </p>
             <p className="truncate text-[11px] text-stone-500">
-              {profile?.allergens?.length
-                ? `No: ${profile.allergens.join(", ")}`
-                : "No allergen exclusions"}
+              {profile?.allergiesUnknown
+                ? "Allergies: Unknown (skipped)"
+                : profile?.allergens?.length
+                  ? `No: ${profile.allergens.join(", ")}`
+                  : "Confirmed no allergies"}
             </p>
           </div>
           <span className="ml-2 shrink-0 text-[11px] font-semibold text-orange-600">Edit</span>
         </button>
+
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-stone-500">
+          <div className="flex items-center gap-2.5">
+            <Link
+              href="/dashboard"
+              className="font-semibold text-[#064E36] underline-offset-2 hover:underline"
+            >
+              Dashboard
+            </Link>
+            <Link
+              href="/orders"
+              className="font-semibold text-[#064E36] underline-offset-2 hover:underline"
+            >
+              Orders
+            </Link>
+            <Link
+              href="/profile"
+              className="font-semibold text-[#064E36] underline-offset-2 hover:underline"
+            >
+              Profile
+            </Link>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 font-semibold text-stone-600 transition hover:bg-stone-100 hover:text-red-700"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Logout
+          </button>
+        </div>
       </div>
     </aside>
   );

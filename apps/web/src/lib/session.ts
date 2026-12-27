@@ -7,10 +7,12 @@ export const SESSION_COOKIE_NAME = "twiggy_session";
 export interface UserProfile {
   id: string;
   email: string;
+  phone?: string | null;
   name: string;
   city: string | null;
   diet: "veg" | "egg" | "nonveg" | "jain" | null;
   allergens: string[];
+  allergiesUnknown?: boolean;
   budget: number | null;
   address: string | null;
   lat: number | null;
@@ -85,6 +87,24 @@ async function provisionSessionToken(profile?: {
 }
 
 /**
+ * Resolves an already-authenticated session from the HttpOnly twiggy_session cookie
+ * without creating a guest user. Returns null when missing or invalid.
+ */
+export async function getAuthenticatedSession(): Promise<{
+  token: string;
+  user: UserProfile;
+} | null> {
+  const cookieStore = await cookies();
+  const existingToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  if (!existingToken) return null;
+
+  const me = await commerceFetch<UserProfile>("/api/me", existingToken);
+  if (!me.ok || !me.data) return null;
+
+  return { token: existingToken, user: me.data };
+}
+
+/**
  * Resolves the current user's server-side Bearer token from an httpOnly cookie.
  * If missing or expired, transparently creates a new isolated user session
  * via Commerce API and marks `isNew = true` so the route attaches the cookie.
@@ -121,5 +141,16 @@ export function attachSessionCookie(response: NextResponse, token: string): void
     secure: nodeEnv === "production",
     path: "/",
     maxAge: 60 * 60 * 24, // 24 hours
+  });
+}
+
+export function clearSessionCookie(response: NextResponse): void {
+  const { nodeEnv } = getWebEnv();
+  response.cookies.set(SESSION_COOKIE_NAME, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: nodeEnv === "production",
+    path: "/",
+    maxAge: 0,
   });
 }

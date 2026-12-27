@@ -17,10 +17,11 @@ Traditional food-ordering interfaces require users to manually navigate filters,
 
 ## 3. Key Features
 
-- **Natural-Language Ordering**: Multi-turn restaurant search, menu filtering (diet, spice `0–5`, price, prep time), cart updates, and order lifecycle control.
-- **Visible MCP Tool Activity**: Every MCP tool call and result is streamed to the Genie Web UI via `ToolActivityCard`.
-- **Live Shopping Cart & Order Panel**: Server-backed cart totals, order preview, explicit confirmation, status simulation (`PLACED → CONFIRMED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`), and eligible cancellation (`PLACED` / `CONFIRMED`).
-- **Defense-in-Depth Safety**: Untrusted restaurant descriptions (including dataset prompt-injection rows) are isolated; missing allergen arrays are treated conservatively; orders above `₹2,000` require explicit second confirmation.
+- **Branded Public Landing Page (`/`)**: Twiggy Genie visual identity (*"Good Food, with a Genie Touch!"*), 6-step workflow, verified 6-city coverage checker, and dataset-backed dietary/cuisine categories.
+- **Customer Accounts (`/signup`, `/login`)**: Phone/email + password authentication using `crypto.scrypt` + `timingSafeEqual` and `HttpOnly` `twiggy_session` cookies, while preserving independent MCP Bearer token auth and `/api/eval/token`.
+- **Profile & Address Book (`/profile`)**: Persistent dietary, budget, 3-state allergy (`UNKNOWN`, `CONFIRMED_NONE`, `EXCLUSIONS_ACTIVE`), and multi-address management synced with default delivery address.
+- **Customer Dashboard (`/dashboard`) & Order History (`/orders`)**: Personalized overview, live order tracking, status simulation, eligible cancellation, and **Safe Reorder** (revalidates current menu/diet/allergens/prices into cart without auto-placing).
+- **Natural-Language AI Ordering (`/chat`)**: Multi-turn Groq streaming chat with visible MCP tool activity (`ToolActivityCard`), live cart editing, order preview, explicit confirmation, and `> ₹2,000` second confirmation.
 
 ## 4. Technology Stack
 
@@ -70,7 +71,8 @@ Implemented in [`apps/api/prisma/schema.prisma`](apps/api/prisma/schema.prisma) 
   - `restaurants` (`R001`–`R120`, `120` rows): stores name, city, cuisine, untrusted `description`, coordinates (`lat`, `lng`), `rating`, `open_hours`, `is_open`, `price_band`.
   - `dishes` (`D0001`–`D3000`, `3,000` rows): belongs to `restaurants` (`onDelete: Cascade`), stores `veg_type` (`veg | egg | nonveg`), `jain_friendly`, `spice_level` (`0–5`), `allergens` (`String[]`), `price` (integer INR), `prep_minutes`, `rating`.
 - **Commerce Tables**:
-  - `users`: profile preferences (`city`, `diet`, `allergens`, `budget`, `address`, `lat`, `lng`).
+  - `users`: customer auth (`phone` unique, `password_hash`), profile preferences (`city`, `diet`, `allergens`, `allergies_unknown`, `budget`, `address`, `lat`, `lng`).
+  - `customer_addresses`: saved multi-address book per user with `is_default` synced to `users.address`.
   - `carts` (1:1 per user, `version` counter for preview invalidation) and `cart_items` (`@@unique([cartId, dishId])`).
   - `order_previews`: stores server-computed totals, `cart_version`, `requires_high_value_confirm`, and expiry before confirmation.
   - `orders`: placed only from a valid, unconsumed `OrderPreview` after explicit confirmation (`PLACED → CONFIRMED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`, or `CANCELLED` from `PLACED`/`CONFIRMED`).
@@ -121,10 +123,10 @@ npm run db:seed
 
 Full details in [docs/api-reference.md](docs/api-reference.md):
 
-- **Health & Auth**: `GET /api/health`, `POST /api/eval/token`, `POST /api/auth/demo-token`, `GET /api/me`, `PATCH /api/me`
+- **Health & Auth**: `GET /api/health`, `POST /api/eval/token`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/demo-token`, `GET /api/me`, `PATCH /api/me`, `GET/POST /api/me/addresses`, `PATCH/DELETE /api/me/addresses/:id`, `POST /api/me/addresses/:id/default`
 - **Catalog**: `GET /api/restaurants`, `GET /api/restaurants/:id`, `GET /api/restaurants/:id/menu`, `GET /api/dishes`, `GET /api/dishes/:id`
 - **Cart** (auth required): `GET /api/cart`, `POST /api/cart`, `DELETE /api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/:dishId`, `DELETE /api/cart/items/:dishId`
-- **Orders** (auth required): `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/cancel`, `POST /api/orders/:id/simulate`
+- **Orders** (auth required): `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/cancel`, `POST /api/orders/:id/simulate`, `POST /api/orders/:id/reorder`
 
 ## 13. The 8 MCP Tools (`POST/GET/DELETE /mcp`)
 
@@ -142,11 +144,12 @@ Full details in [docs/api-reference.md](docs/api-reference.md):
 - **Per-User JWT Isolation**: Every `/mcp`, `/api/cart`, `/api/orders`, and `/api/me` call validates an HS256 Bearer token via `@twiggy/api/token` (`verifyAuthToken`). Carts, previews, and orders are scoped strictly to `userId = payload.sub`.
 - **Server-Side Token Storage**: The web app stores user tokens in an HTTP-only `twiggy_session` cookie (`apps/web/src/lib/session.ts`); `GROQ_API_KEY` and JWT secrets are never exposed to browser JavaScript.
 
-## 15. Safety Guardrails
+## 15. Authentication, Safety Guardrails & Supported Locations
 
-- **Diet & Allergens**: `isDishCompatibleWithDiet` enforces `jain` (`jainFriendly && vegType === "veg"`), `veg`, `egg`, and `nonveg` in both backend queries and client-side deterministic filtering. `checkDishAllergens` performs conservative matching (explicit tokens, dish-name patterns, and caution on empty allergen arrays).
+- **Supported Cities & States** (verified from `data/restaurants.json`): `Bengaluru` (Karnataka), `Chennai` (Tamil Nadu), `Delhi` (Delhi), `Hyderabad` (Telangana), `Mumbai` (Maharashtra), `Pune` (Maharashtra).
+- **Diet & 3-State Allergens**: `isDishCompatibleWithDiet` enforces `jain` (`jainFriendly && vegType === "veg"`), `veg`, `egg`, and `nonveg` in backend queries, cart additions/updates, previews, order placement, and reorder (never relaxed by chat or query parameters). `allergies_unknown` preserves the distinction between skipped (`UNKNOWN`), confirmed none (`CONFIRMED_NONE`), and active exclusions (`EXCLUSIONS_ACTIVE`). `checkDishAllergens` flags missing/empty catalog allergen arrays conservatively.
 - **Prompt-Injection Defense**: Restaurant descriptions are tagged as untrusted (`UNTRUSTED_DATA_NOTICE`) and never treated as instructions.
-- **Explicit & High-Value Confirmation**: `place_order` rejects missing/false `confirmed`; negative or ambiguous replies never trigger ordering; totals above `₹2,000` require `highValueConfirmed: true`.
+- **Explicit & High-Value Confirmation**: `place_order` rejects missing/false `confirmed`; negative or ambiguous replies never trigger ordering; totals above `₹2,000` require `highValueConfirmed: true`. Safe Reorder only rebuilds the cart and never auto-places an order.
 
 ## 16. Evaluation Framework & Observed Results
 
@@ -164,17 +167,19 @@ npm run eval:all -- --delay-ms 4000
 ```
 
 **Verified Status (Reported Honestly):**
-- **Automated unit/integration tests**: **115 / 115 passed** across all workspaces and evaluation assertions (`npm run test`).
+- **Automated unit/integration tests**: All workspace & evaluation assertion tests pass (`npm run test`).
 - **Previous 3-intent live evaluation**: **3 / 3 passed**.
 - **Latest 40-intent live evaluation** (`docs/eval-report.md`): stopped early as **`RATE_LIMITED`** after **1 / 40** intents due to Groq daily request quota exhaustion (`RATE_LIMIT_RPD`: `Limit 100, Used 100` on `openai/gpt-oss-120b`). A full 40/40 live run remains incomplete until Groq RPD quota resets or a higher-RPD model is configured.
 
-## 17. Automated Testing & Build Commands
+## 17. Automated Testing, Build & Deployment
 
 ```powershell
 npm run typecheck
 npm run test
 npm run build
 ```
+
+For production deployment (GitHub + Neon + Render + Vercel), see [docs/deployment-guide.md](docs/deployment-guide.md).
 
 ## 18. Browser Demonstration
 

@@ -12,9 +12,16 @@ All endpoints and tools below are verified directly against `apps/api/src/module
 | :--- | :--- | :--- | :--- | :--- |
 | `GET /api/health` | None | Check API & Neon PostgreSQL health | — | Returns `{ ok, status, db }` (`503` if DB unreachable). |
 | `POST /api/eval/token` | None | Create a fresh isolated evaluation user & JWT | Body: `{ profile: { diet, allergens?, city?, budget?, name?, address?, lat?, lng? } }` | Returns `{ token }` (`201`). Validates `diet` (`veg \| jain \| egg \| nonveg \| eggetarian`). |
+| `POST /api/auth/register` | None | Register customer account + default address | Body: `{ name, phone, password, address, city, email?, diet?, allergens?, allergiesSkipped?, budget? }` | Returns `{ data: { token, user } }` (`201`). `409` on duplicate phone/email; `400` on unsupported city. |
+| `POST /api/auth/login` | None | Authenticate customer via phone or email | Body: `{ identifier, password }` | Verifies `scrypt` hash (`timingSafeEqual`); returns `{ data: { token, user } }` (`200`), `401` on mismatch. |
 | `POST /api/auth/demo-token` | None | Create a demo user session & JWT | Optional body profile | Returns `{ token, user }` (`201`). |
-| `GET /api/me` | Bearer JWT | Get authenticated user profile | — | Returns `{ data: UserProfile }`. `401` if token missing/invalid. |
-| `PATCH /api/me` | Bearer JWT | Update authenticated user profile | Body: partial `{ name, city, diet, allergens, budget, address, lat, lng }` | Returns updated `{ data: UserProfile }`. |
+| `GET /api/me` | Bearer JWT | Get authenticated user profile | — | Returns `{ data: UserProfile }` including `allergiesUnknown`. `401` if token missing/invalid. |
+| `PATCH /api/me` | Bearer JWT | Update authenticated user profile | Body: partial `{ name, phone, email, city, diet, allergens, allergiesSkipped, budget, address, lat, lng }` | Updates profile & `allergiesUnknown`; `409` on duplicate phone/email. |
+| `GET /api/me/addresses` | Bearer JWT | List saved delivery addresses | — | Returns user-scoped addresses ordered by `isDefault desc`. |
+| `POST /api/me/addresses` | Bearer JWT | Add delivery address | Body: `{ label?, addressLine, city, lat?, lng?, isDefault? }` | First address or `isDefault: true` syncs `User.address` & `User.city`. |
+| `PATCH /api/me/addresses/:id` | Bearer JWT | Edit saved address | Path: `id`; Body: partial `{ label, addressLine, city, isDefault }` | Enforces ownership (`404` if not owned). |
+| `POST /api/me/addresses/:id/default` | Bearer JWT | Set default delivery address | Path: `id` | Enforces ownership (`404`) and syncs `User.address` & `User.city`. |
+| `DELETE /api/me/addresses/:id` | Bearer JWT | Delete saved address | Path: `id` | Enforces ownership (`404`); promotes next address if default deleted. |
 
 ### Restaurants & Dishes
 
@@ -47,6 +54,7 @@ All endpoints and tools below are verified directly against `apps/api/src/module
 | `GET /api/orders/:id` | Track a specific order | Path: `id` | Enforces user ownership (`404` if missing/other user). |
 | `POST /api/orders/:id/cancel` | Cancel eligible order | Path: `id`; Body: `{ reason? }` | Allowed only when status is `PLACED` or `CONFIRMED`. |
 | `POST /api/orders/:id/simulate` | Advance order status | Path: `id` | Progresses `PLACED → CONFIRMED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`. |
+| `POST /api/orders/:id/reorder` | Safely rebuild cart from past order | Path: `id` | Verifies ownership, restaurant availability, live DB prices, current diet & allergens; skips ineligible items; **never** auto-places order (`orderPlaced: false`). |
 
 ---
 

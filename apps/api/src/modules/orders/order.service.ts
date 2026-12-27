@@ -15,6 +15,7 @@ import type { AppEnv } from "../../config/env.js";
 import { assertRestaurantAcceptingOrders } from "../../lib/availability.js";
 import { AppError } from "../../lib/errors.js";
 import { calculatePricing } from "../../lib/pricing.js";
+import { CartService } from "../carts/cart.service.js";
 import { serializeRestaurant } from "../restaurants/restaurant.service.js";
 
 const PREVIEW_TTL_MINUTES = 15;
@@ -49,6 +50,11 @@ export class OrderService {
   ): string[] {
     const userDiet = asDietProfile(user.diet);
     const warnings: string[] = [];
+    if (user.allergiesUnknown && items.length > 0) {
+      warnings.push(
+        "Allergy preferences have not been provided (UNKNOWN). Missing or empty catalog allergen data cannot be verified as allergen-free."
+      );
+    }
 
     for (const item of items) {
       if (userDiet && !isDishCompatibleWithDiet(item.dish, userDiet)) {
@@ -498,5 +504,118 @@ export class OrderService {
     });
 
     return this.formatOrder(updated);
+  }
+
+  /**
+   * Safely rebuilds the authenticated user's cart from a previous order:
+   * - Verifies order ownership
+   * - Re-checks restaurant availability, current dish existence, current DB price,
+   *   current dietary restrictions, and current conservative allergen rules
+   * - Skips incompatible/unavailable dishes without substituting them
+   * - NEVER places an order automatically (user must review cart, preview, and confirm)
+   */
+  async reorderToCart(user: User, orderId: string) {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        restaurant: true,
+        items: true,
+      },
+    });
+    if (!order || order.userId !== user.id) {
+      throw new AppError(404, "NOT_FOUND", `Order not found: ${orderId}`);
+    }
+
+    assertRestaurantAcceptingOrders(order.restaurant, this.env.enforceOpenHours);
+
+    const userDiet = asDietProfile(user.diet);
+    const userAllergens = user.allergens ?? [];
+    const eligibleItems: Array<{ dishId: string; quantity: number }> = [];
+    const skippedItems: Array<{ dishId: string; dishName: string; reason: string }> = [];
+
+    for (const item of order.items) {
+      const currentDish = await this.prisma.dish.findUnique({
+        where: { id: item.dishId },
+      });
+      if (!currentDish || currentDish.restaurantId !== order.restaurantId) {
+        skippedItems.push({
+          dishId: item.dishId,
+          dishName: item.dishName,
+          reason: "Dish is no longer available on the current menu.",
+        });
+        continue;
+      }
+
+      if (userDiet && !isDishCompatibleWithDiet(currentDish, userDiet)) {
+        skippedItems.push({
+          dishId: currentDish.id,
+          dishName: currentDish.name,
+          reason: `Incompatible with your current dietary preference (${userDiet}).`,
+        });
+        continue;
+      }
+
+      const allergenCheck = checkDishAllergens(currentDish, userAllergens);
+      if (!allergenCheck.safe) {
+        const matched = [
+          ...allergenCheck.matchedExplicit,
+          ...allergenCheck.matchedConservativeByName.map((a) => `${a} (conservative name check)`),
+        ];
+        skippedItems.push({
+          dishId: currentDish.id,
+          dishName: currentDish.name,
+          reason: `Conflicts with your current allergen exclusions: ${matched.join(", ")}.`,
+        });
+        continue;
+      }
+
+      eligibleItems.push({
+        dishId: currentDish.id,
+        quantity: Math.min(50, Math.max(1, item.quantity)),
+      });
+    }
+
+    if (eligibleItems.length === 0) {
+      throw new AppError(
+        422,
+        "VALIDATION_ERROR",
+        "None of the dishes from this order are currently eligible for reorder under your profile and menu availability.",
+        { skippedItems }
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      let cart = await tx.cart.findUnique({ where: { userId: user.id } });
+      if (!cart) {
+        cart = await tx.cart.create({ data: { userId: user.id } });
+      }
+
+      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+      for (const entry of eligibleItems) {
+        await tx.cartItem.create({
+          data: {
+            cartId: cart.id,
+            dishId: entry.dishId,
+            quantity: entry.quantity,
+          },
+        });
+      }
+
+      await tx.cart.update({
+        where: { id: cart.id },
+        data: {
+          restaurantId: order.restaurantId,
+          version: { increment: 1 },
+        },
+      });
+    });
+
+    const cart = await new CartService(this.prisma, this.env).getOrCreateCart(user);
+    return {
+      cart,
+      skippedItems,
+      addedCount: eligibleItems.length,
+      orderPlaced: false,
+    };
   }
 }

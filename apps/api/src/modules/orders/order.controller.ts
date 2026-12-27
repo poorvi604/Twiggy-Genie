@@ -47,4 +47,11 @@ export class OrderController {
     const order = await this.service.simulateNextStatus(req.user, id);
     res.json({ data: order });
   };
+
+  reorderOrder: RequestHandler = async (req, res) => {
+    if (!req.user) throw new AppError(401, "UNAUTHORIZED", "Authentication required");
+    const { id } = res.locals.validatedParams as { id: string };
+    const result = await this.service.reorderToCart(req.user, id);
+    res.status(200).json({ data: result });
+  };
 }

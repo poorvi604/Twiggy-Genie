@@ -9,7 +9,11 @@ import {
   toGroqTools,
   type GroqClientLike,
 } from "../src/lib/ai/groq-provider";
-import { sanitizeMcpToolArgs } from "../src/lib/ai/safety-guards";
+import {
+  compactToolResultForModel,
+  sanitizeMcpToolArgs,
+  updateMemoryFromToolResult,
+} from "../src/lib/ai/safety-guards";
 import { getAiProvider } from "../src/lib/ai/provider";
 import type { ChatMemory, OrchestratorEvent } from "../src/lib/ai/types";
 import type { UserProfile } from "../src/lib/session";
@@ -2821,5 +2825,1443 @@ describe("GroqAiProvider tool-arg sanitization, rate-limit backoff & profile con
       expect(errEvent!.message).toContain(`RATE_LIMIT_${kind} (429)`);
       expect(collectTokens(events)).toBe("");
     }
+  });
+
+  it("Phase 4 personalization: seeds budget/UNKNOWN allergy status into Groq context and blocks relaxing saved veg diet", async () => {
+    const capturedBodies: any[] = [];
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async (body) => {
+            capturedBodies.push(body);
+            return makeChunkStream([
+              { choices: [{ delta: { content: "Showing vegetarian options within ₹500." } }] },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const vegUserUnknownAllergy = {
+      ...mockUser,
+      diet: "veg" as const,
+      allergens: [],
+      allergiesUnknown: true,
+      budget: 500,
+      city: "Bengaluru",
+    };
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "I want nonveg chicken biryani" }],
+      user: vegUserUnknownAllergy,
+      memory: {},
+      callMcpTool: vi.fn(),
+      emit: (e) => events.push(e),
+    });
+
+    const sysPrompt = capturedBodies[0].messages[0].content as string;
+    expect(sysPrompt).toContain("allergens=UNKNOWN");
+    expect(sysPrompt).toContain("budget=500");
+    // Saved veg diet must NEVER be relaxed to nonveg by chat text
+    expect(sysPrompt).toContain("diet=veg");
+  });
+});
+
+describe("Allergy wording & prep-time vs delivery-time accuracy", () => {
+  it("compactToolResultForModel separates dish-level allergens from UNKNOWN customer profile and flags unverified delivery ETA", () => {
+    const compactedMenu = JSON.parse(
+      compactToolResultForModel(
+        "get_menu",
+        true,
+        {
+          restaurant: { id: "R001", name: "Spice Villa", city: "Bengaluru", isOpen: true },
+          appliedFilters: { allergiesUnknown: true },
+          items: [
+            {
+              id: "D001",
+              name: "Peanut Noodles",
+              price: 220,
+              vegType: "veg",
+              jainFriendly: false,
+              spiceLevel: 3,
+              prepMinutes: 18,
+              allergens: ["gluten", "peanut"],
+            },
+            {
+              id: "D002",
+              name: "Plain Rice",
+              price: 120,
+              vegType: "veg",
+              jainFriendly: true,
+              spiceLevel: 0,
+              prepMinutes: 10,
+              allergens: [],
+            },
+          ],
+        },
+        "Loaded menu"
+      )
+    ) as Record<string, any>;
+
+    expect(compactedMenu.customerAllergyState).toBe("UNKNOWN");
+    expect(compactedMenu.dishes[0].dishAllergensLabel).toBe("Contains: gluten, peanut");
+    expect(compactedMenu.dishes[1].dishAllergensLabel).toBe(
+      "Ingredient/allergen info incomplete in catalog (do not assume allergen-free)"
+    );
+
+    const compactedPreview = JSON.parse(
+      compactToolResultForModel(
+        "preview_order",
+        true,
+        {
+          previewId: "prev_1",
+          restaurant: { id: "R001", name: "Spice Villa", isOpen: true },
+          items: [{ dishId: "D001", name: "Peanut Noodles", quantity: 1, lineTotal: 220 }],
+          pricing: { subtotal: 220, tax: 11, deliveryFee: 30, total: 261 },
+          delivery: { address: "12 MG Road, Bengaluru", etaMinutes: null, etaStatus: "UNVERIFIED" },
+          requiresReconfirmation: false,
+        },
+        "Previewed order"
+      )
+    ) as Record<string, any>;
+
+    expect(compactedPreview.deliveryEtaVerified).toBe(false);
+    expect(String(compactedPreview.deliveryEtaNote).toLowerCase()).toContain(
+      "delivery time cannot currently be verified"
+    );
+  });
+
+  it("GroqAiProvider system prompt and final summary prompt enforce dish-level Contains wording and Prep time vs delivery ETA distinction", async () => {
+    const capturedBodies: any[] = [];
+    let callCount = 0;
+
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async (body: any) => {
+            callCount++;
+            capturedBodies.push(body);
+            if (callCount <= 4) {
+              const restId = `R00${callCount}`;
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: `c_${callCount}`,
+                            function: { name: "get_menu", arguments: `{"restaurantId":"${restId}"}` },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        "Peanut Noodles — Prep time: 18 min · Contains: gluten, peanut (dish-level allergen info). Delivery time cannot currently be verified.",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (_name: string, args: Record<string, unknown>) => ({
+      ok: true,
+      text: "Loaded 1",
+      structuredContent: {
+        restaurant: { id: args.restaurantId, name: "Spice Villa", city: "Bengaluru", isOpen: true },
+        total: 1,
+        items: [
+          {
+            id: "D001",
+            name: "Peanut Noodles",
+            price: 220,
+            vegType: "veg",
+            jainFriendly: false,
+            spiceLevel: 3,
+            prepMinutes: 18,
+            rating: 4.4,
+            allergens: ["gluten", "peanut"],
+          },
+        ],
+      },
+    }));
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Find spicy veg food under 300 that arrives in 30 minutes" }],
+      user: { ...mockUser, allergens: [], allergiesUnknown: true },
+      memory: {},
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    const sysPrompt = String(capturedBodies[0].messages[0].content);
+    expect(sysPrompt).toContain("Contains: <allergens>");
+    expect(sysPrompt).toContain("do not describe every dish as potentially unsafe");
+    expect(sysPrompt).toContain("Prep time");
+    expect(sysPrompt).toContain("delivery time cannot currently be verified");
+
+    const summarySysPrompt = String(capturedBodies[4].messages[0].content);
+    expect(summarySysPrompt).toContain("Contains: ...");
+    expect(summarySysPrompt).toContain("Prep time");
+    expect(summarySysPrompt).toContain("delivery time cannot currently be verified");
+  });
+
+  it("GroqAiProvider deterministic fallback formats Contains: <allergens> and Prep time without calling dishes unsafe for UNKNOWN allergies", async () => {
+    let groqCalls = 0;
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async () => {
+            groqCalls++;
+            if (groqCalls <= 4) {
+              const restId = `R00${groqCalls}`;
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: `c_${groqCalls}`,
+                            function: { name: "get_menu", arguments: `{"restaurantId":"${restId}"}` },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            throw new Error("Tool choice is none, but model called a tool.");
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (_name: string, args: Record<string, unknown>) => ({
+      ok: true,
+      text: "Loaded 1",
+      structuredContent: {
+        restaurant: { id: args.restaurantId, name: "Spice Villa", city: "Bengaluru", isOpen: true },
+        total: 1,
+        items: [
+          {
+            id: "D001",
+            name: "Peanut Noodles",
+            price: 220,
+            vegType: "veg",
+            jainFriendly: false,
+            spiceLevel: 3,
+            prepMinutes: 18,
+            rating: 4.4,
+            allergens: ["gluten", "peanut"],
+          },
+        ],
+      },
+    }));
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Find spicy veg food under 300" }],
+      user: { ...mockUser, allergens: [], allergiesUnknown: true },
+      memory: {},
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    const output = collectTokens(events);
+    expect(output).toContain("Contains: gluten, peanut");
+    expect(output).toContain("Prep time: 18 min");
+    expect(output.toLowerCase()).not.toContain("potentially unsafe");
+  });
+});
+
+describe("Saved dietary preference vs temporary search diet", () => {
+  const nonvegDelhiUser: UserProfile = {
+    ...mockUser,
+    city: "Delhi",
+    diet: "nonveg",
+    allergens: [],
+    allergiesUnknown: true,
+    budget: 500,
+    address: "Laxmi Nagar near metro station",
+  };
+
+  it("distinguishes saved nonveg profile from temporary vegetarian search in system prompt and add_to_cart flow", async () => {
+    const capturedBodies: any[] = [];
+    let callCount = 0;
+
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async (body: any) => {
+            callCount++;
+            capturedBodies.push(body);
+            if (callCount === 1) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: "tc_add_veg",
+                            function: {
+                              name: "add_to_cart",
+                              arguments: '{"dishId":"D0219","quantity":1}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        "Added Chole Bhature (Regular) to your cart. Your saved dietary preference remains nonveg.",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async () => ({
+      ok: true,
+      text: "Added 1x D0219 to cart.",
+      structuredContent: {
+        itemCount: 1,
+        restaurant: { id: "R011", name: "Delhi Kitchen 11", isOpen: true },
+        items: [
+          {
+            dishId: "D0219",
+            name: "Chole Bhature (Regular)",
+            quantity: 1,
+            unitPrice: 180,
+            lineTotal: 180,
+            allergens: ["gluten"],
+          },
+        ],
+        pricing: { subtotal: 180, taxRatePercent: 5, taxes: 9, deliveryCharges: 30, total: 219 },
+        warnings: [],
+      },
+    }));
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Search vegetarian dishes and add D0219 to cart" }],
+      user: nonvegDelhiUser,
+      memory: {},
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    const sysPrompt = String(capturedBodies[0].messages[0].content);
+    expect(sysPrompt).toContain("User profile (saved preferences — authoritative");
+    expect(sysPrompt).toContain("diet=nonveg");
+    expect(sysPrompt).toContain("Active search constraints (temporary conversational filter ONLY");
+    expect(sysPrompt).toContain("diet=veg");
+    expect(nonvegDelhiUser.diet).toBe("nonveg");
+  });
+
+  it("final-summary path includes saved nonveg profile diet separately from active veg search filter", async () => {
+    const capturedBodies: any[] = [];
+    let callCount = 0;
+
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async (body: any) => {
+            callCount++;
+            capturedBodies.push(body);
+            if (callCount <= 4) {
+              const restId = `R01${callCount}`;
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: `c_${callCount}`,
+                            function: { name: "get_menu", arguments: `{"restaurantId":"${restId}"}` },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content: "Found vegetarian options. Your saved profile remains nonveg.",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (_name: string, args: Record<string, unknown>) => ({
+      ok: true,
+      text: "Loaded 1",
+      structuredContent: {
+        restaurant: { id: args.restaurantId, name: "Delhi Kitchen", city: "Delhi", isOpen: true },
+        total: 1,
+        items: [
+          {
+            id: "D0219",
+            name: "Chole Bhature (Regular)",
+            price: 180,
+            vegType: "veg",
+            jainFriendly: false,
+            spiceLevel: 2,
+            prepMinutes: 15,
+            rating: 4.5,
+            allergens: ["gluten"],
+          },
+        ],
+      },
+    }));
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Find vegetarian dishes in Delhi" }],
+      user: nonvegDelhiUser,
+      memory: {},
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    const summarySysPrompt = String(capturedBodies[4].messages[0].content);
+    expect(summarySysPrompt).toContain("Saved user profile (authoritative, unchanged by search filters): diet=nonveg");
+    expect(summarySysPrompt).toContain("Active search constraints (temporary conversational filter only, not saved profile):");
+    expect(summarySysPrompt).toContain("diet=veg");
+    expect(summarySysPrompt).toContain("Never describe a temporary search diet filter as the user's saved dietary preference.");
+  });
+
+  it("retains temporary veg filter on follow-up within the same search, and clears it on a new unrelated search", async () => {
+    const createMock = vi.fn(async () =>
+      makeChunkStream([{ choices: [{ delta: { content: "Done." } }] }])
+    );
+    const mockClient: GroqClientLike = {
+      chat: { completions: { create: createMock } },
+    };
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+
+    // Follow-up within the same search retains temporary veg filter
+    const followUpEvents: OrchestratorEvent[] = [];
+    await provider.runTurn({
+      messages: [
+        { role: "user", content: "Find vegetarian dishes in Delhi" },
+        { role: "assistant", content: "Found Chole Bhature." },
+        { role: "user", content: "Show me more options under 250" },
+      ],
+      user: nonvegDelhiUser,
+      memory: { activeConstraints: { city: "Delhi", diet: "veg" } },
+      callMcpTool: vi.fn(),
+      emit: (e) => followUpEvents.push(e),
+    });
+    const followUpMemory = followUpEvents.find((e) => e.type === "memory") as
+      | Extract<OrchestratorEvent, { type: "memory" }>
+      | undefined;
+    expect(followUpMemory?.memory.activeConstraints?.diet).toBe("veg");
+
+    // New unrelated search clears stale temporary veg filter back to saved nonveg
+    const newSearchEvents: OrchestratorEvent[] = [];
+    await provider.runTurn({
+      messages: [
+        { role: "user", content: "Find vegetarian dishes in Delhi" },
+        { role: "assistant", content: "Found Chole Bhature." },
+        { role: "user", content: "Start a new search for chicken biryani" },
+      ],
+      user: nonvegDelhiUser,
+      memory: { activeConstraints: { city: "Delhi", diet: "veg" } },
+      callMcpTool: vi.fn(),
+      emit: (e) => newSearchEvents.push(e),
+    });
+    const newSearchMemory = newSearchEvents.find((e) => e.type === "memory") as
+      | Extract<OrchestratorEvent, { type: "memory" }>
+      | undefined;
+    expect(newSearchMemory?.memory.activeConstraints?.diet).toBe("nonveg");
+  });
+});
+
+describe("'Show me more' restaurant search & cache handling", () => {
+  const nonvegDelhiUser: UserProfile = {
+    ...mockUser,
+    city: "Delhi",
+    diet: "nonveg",
+    allergens: [],
+    allergiesUnknown: true,
+    budget: 500,
+    address: "Laxmi Nagar near metro station",
+  };
+
+  it("reuses cached restaurants, excludes already-checked ones, calls get_menu with active veg constraints, and keeps saved nonveg profile", async () => {
+    const capturedBodies: any[] = [];
+    let callCount = 0;
+
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async (body: any) => {
+            callCount++;
+            capturedBodies.push(body);
+            if (callCount === 1) {
+              // Model tries search_restaurants first, which must be blocked in favor of cached restaurants
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: "tc_blocked_search",
+                            function: {
+                              name: "search_restaurants",
+                              arguments: '{"city":"Delhi","query":"vegetarian spicy under 300"}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            if (callCount === 2) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: "tc_menu_r033",
+                            function: { name: "get_menu", arguments: '{"restaurantId":"R033"}' },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content: "Here are more spicy vegetarian dishes under ₹300 from Delhi Spice 33.",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      ok: true,
+      text: "Loaded 1",
+      structuredContent: {
+        restaurant: { id: "R033", name: "Delhi Spice 33", city: "Delhi", isOpen: true },
+        total: 1,
+        items: [
+          {
+            id: "D0501",
+            name: "Chilli Paneer",
+            price: 240,
+            vegType: "veg",
+            jainFriendly: false,
+            spiceLevel: 4,
+            prepMinutes: 15,
+            rating: 4.5,
+            allergens: ["dairy"],
+          },
+        ],
+      },
+    }));
+
+    const memory: ChatMemory = {
+      activeConstraints: { city: "Delhi", diet: "veg", maxPrice: 300, minSpice: 3 },
+      cachedRestaurants: [
+        { id: "R009", name: "Dragon Express 9", city: "Delhi", cuisine: "Chinese", rating: 4.3, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+        { id: "R021", name: "Dosa Cafe 21", city: "Delhi", cuisine: "South Indian", rating: 4.4, priceBand: 2, isOpen: true, openHours: "08:00-22:00" },
+        { id: "R033", name: "Delhi Spice 33", city: "Delhi", cuisine: "North Indian", rating: 4.5, priceBand: 2, isOpen: true, openHours: "11:00-23:00" },
+      ],
+      cachedMenus: {
+        R009: {
+          restaurant: { id: "R009", name: "Dragon Express 9", city: "Delhi", isOpen: true },
+          dishes: [{ id: "D0100", name: "Veg Hakka Noodles", price: 220, vegType: "veg", jainFriendly: false, spiceLevel: 3, prepMinutes: 12, rating: 4.2, allergens: ["gluten"] }],
+        },
+        R021: {
+          restaurant: { id: "R021", name: "Dosa Cafe 21", city: "Delhi", isOpen: true },
+          dishes: [{ id: "D0200", name: "Masala Dosa", price: 180, vegType: "veg", jainFriendly: false, spiceLevel: 3, prepMinutes: 10, rating: 4.4, allergens: [] }],
+        },
+      },
+    };
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [
+        { role: "user", content: "Find vegetarian, spicy dishes in Delhi under ₹300." },
+        { role: "assistant", content: "Found dishes at Dragon Express 9 and Dosa Cafe 21." },
+        { role: "user", content: "Show me more vegetarian options." },
+      ],
+      user: nonvegDelhiUser,
+      memory,
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    // search_restaurants was NOT executed; only get_menu for R033 ran
+    expect(callMcpTool).toHaveBeenCalledTimes(1);
+    expect(callMcpTool).toHaveBeenCalledWith(
+      "get_menu",
+      expect.objectContaining({
+        restaurantId: "R033",
+        diet: "veg",
+        maxPrice: 300,
+        minSpice: 3,
+      })
+    );
+    expect(nonvegDelhiUser.diet).toBe("nonveg");
+    const sysPrompt = String(capturedBodies[0].messages[0].content);
+    expect(sysPrompt).toContain("CONTINUATION REQUEST");
+    expect(sysPrompt).toContain("R033");
+    expect(sysPrompt).not.toContain("Unchecked cached open restaurants are already available (R009");
+  });
+
+  it("sanitizeMcpToolArgs strips generic diet/spice/price terms from search_restaurants.query while preserving names and cuisines", () => {
+    const stripped1 = sanitizeMcpToolArgs("search_restaurants", {
+      city: "Delhi",
+      query: "vegetarian spicy under 300",
+    });
+    expect(stripped1.query).toBeUndefined();
+    expect(stripped1.city).toBe("Delhi");
+
+    const stripped2 = sanitizeMcpToolArgs("search_restaurants", {
+      city: "Delhi",
+      query: "veg spicy",
+    });
+    expect(stripped2.query).toBeUndefined();
+
+    const preservedName = sanitizeMcpToolArgs("search_restaurants", {
+      city: "Delhi",
+      query: "Dragon Express 9",
+    });
+    expect(preservedName.query).toBe("Dragon Express 9");
+
+    const preservedCuisine = sanitizeMcpToolArgs("search_restaurants", {
+      city: "Delhi",
+      query: "spicy South Indian",
+    });
+    expect(preservedCuisine.query).toBe("South Indian");
+  });
+
+  it("empty search_restaurants result does not overwrite existing valid cachedRestaurants", () => {
+    const memory: ChatMemory = {
+      cachedRestaurants: [
+        { id: "R009", name: "Dragon Express 9", city: "Delhi", cuisine: "Chinese", rating: 4.3, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+      ],
+    };
+    const emit = vi.fn();
+    updateMemoryFromToolResult(memory, "search_restaurants", true, { total: 0, items: [] }, emit);
+    expect(memory.cachedRestaurants).toHaveLength(1);
+    expect(memory.cachedRestaurants?.[0]?.id).toBe("R009");
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("fallback response retains Delhi and never asks for a city when remaining cached restaurants have no matches", async () => {
+    let callCount = 0;
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async () => {
+            callCount++;
+            if (callCount <= 4) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: `c_${callCount}`,
+                            function: { name: "get_menu", arguments: '{"restaurantId":"R033"}' },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            throw new Error("Tool choice is none, but model called a tool.");
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async () => ({
+      ok: true,
+      text: "Loaded 0",
+      structuredContent: {
+        restaurant: { id: "R033", name: "Delhi Spice 33", city: "Delhi", isOpen: true },
+        total: 0,
+        items: [],
+      },
+    }));
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [
+        { role: "user", content: "Find vegetarian, spicy dishes in Delhi under ₹300." },
+        { role: "assistant", content: "Found dishes at Dragon Express 9." },
+        { role: "user", content: "Show me more vegetarian options." },
+      ],
+      user: nonvegDelhiUser,
+      memory: {
+        activeConstraints: { city: "Delhi", diet: "veg", maxPrice: 300, minSpice: 3 },
+        cachedRestaurants: [
+          { id: "R009", name: "Dragon Express 9", city: "Delhi", cuisine: "Chinese", rating: 4.3, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+          { id: "R033", name: "Delhi Spice 33", city: "Delhi", cuisine: "North Indian", rating: 4.5, priceBand: 2, isOpen: true, openHours: "11:00-23:00" },
+        ],
+        cachedMenus: {
+          R009: {
+            restaurant: { id: "R009", name: "Dragon Express 9", city: "Delhi", isOpen: true },
+            dishes: [],
+          },
+        },
+      },
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    const output = collectTokens(events);
+    expect(output).toContain("Delhi");
+    expect(output.toLowerCase()).not.toContain("provide a city");
+    expect(output.toLowerCase()).not.toContain("which city");
+  });
+
+  it("deterministically calls get_menu on remaining cached restaurants even when Groq returns toolCalls=[] asking for city", async () => {
+    let callCount = 0;
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async () => {
+            callCount++;
+            if (callCount === 1) {
+              // Simulate the exact browser bug: Groq returns plain text asking for city with no tool calls
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        content:
+                          "Sure! To find the best vegetarian options for you, could you let me know which city (or area) you're looking to order from?",
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            // Final summary turn after deterministic get_menu
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        "Here are more spicy vegetarian options in Delhi under ₹300 from **Delhi Spice 33**: Chilli Paneer (`D0501`, ₹240).",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+      ok: true,
+      text: "Loaded 1",
+      structuredContent: {
+        restaurant: { id: "R033", name: "Delhi Spice 33", city: "Delhi", isOpen: true },
+        total: 1,
+        items: [
+          {
+            id: "D0501",
+            name: "Chilli Paneer",
+            price: 240,
+            vegType: "veg",
+            jainFriendly: false,
+            spiceLevel: 4,
+            prepMinutes: 15,
+            rating: 4.5,
+            allergens: ["dairy"],
+          },
+        ],
+      },
+    }));
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [
+        { role: "user", content: "Find vegetarian, spicy dishes in Delhi under ₹300." },
+        { role: "assistant", content: "Found dishes at Dragon Express 9 and Dosa Cafe 21." },
+        { role: "user", content: "Show me more vegetarian options." },
+      ],
+      user: nonvegDelhiUser,
+      memory: {
+        activeConstraints: { city: "Delhi", diet: "veg", maxPrice: 300, minSpice: 3 },
+        cachedRestaurants: [
+          { id: "R009", name: "Dragon Express 9", city: "Delhi", cuisine: "Chinese", rating: 4.3, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+          { id: "R021", name: "Dosa Cafe 21", city: "Delhi", cuisine: "South Indian", rating: 4.4, priceBand: 2, isOpen: true, openHours: "08:00-22:00" },
+          { id: "R033", name: "Delhi Spice 33", city: "Delhi", cuisine: "North Indian", rating: 4.5, priceBand: 2, isOpen: true, openHours: "11:00-23:00" },
+        ],
+        cachedMenus: {
+          R009: {
+            restaurant: { id: "R009", name: "Dragon Express 9", city: "Delhi", isOpen: true },
+            dishes: [],
+          },
+          R021: {
+            restaurant: { id: "R021", name: "Dosa Cafe 21", city: "Delhi", isOpen: true },
+            dishes: [],
+          },
+        },
+      },
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    expect(callMcpTool).toHaveBeenCalledTimes(1);
+    expect(callMcpTool).toHaveBeenCalledWith(
+      "get_menu",
+      expect.objectContaining({
+        restaurantId: "R033",
+        diet: "veg",
+        maxPrice: 300,
+        minSpice: 3,
+      })
+    );
+
+    const output = collectTokens(events);
+    expect(output).toContain("Delhi Spice 33");
+    expect(output).toContain("Chilli Paneer");
+    expect(output.toLowerCase()).not.toContain("which city");
+    expect(output.toLowerCase()).not.toContain("looking to order from");
+  });
+
+  it("replaces bogus city clarification with a Delhi-aware no-more-dishes message when cached restaurants are exhausted", async () => {
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async () =>
+            makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        "Sure! Could you let me know which city (or area) you're looking to order from?",
+                    },
+                  },
+                ],
+              },
+            ])
+          ),
+        },
+      },
+    };
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [
+        { role: "user", content: "Find vegetarian, spicy dishes in Delhi under ₹300." },
+        { role: "assistant", content: "Found dishes at Dragon Express 9." },
+        { role: "user", content: "Show me more vegetarian options." },
+      ],
+      user: nonvegDelhiUser,
+      memory: {
+        activeConstraints: { city: "Delhi", diet: "veg", maxPrice: 300, minSpice: 3 },
+        cachedRestaurants: [
+          { id: "R009", name: "Dragon Express 9", city: "Delhi", cuisine: "Chinese", rating: 4.3, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+        ],
+        cachedMenus: {
+          R009: {
+            restaurant: { id: "R009", name: "Dragon Express 9", city: "Delhi", isOpen: true },
+            dishes: [],
+          },
+        },
+      },
+      callMcpTool: vi.fn(),
+      emit: (e) => events.push(e),
+    });
+
+    const output = collectTokens(events);
+    expect(output).toContain("Delhi");
+    expect(output.toLowerCase()).not.toContain("which city");
+  });
+});
+
+describe("Chicken biryani search & unverified dish claim prevention", () => {
+  const nonvegDelhiUser: UserProfile = {
+    ...mockUser,
+    city: "Delhi",
+    diet: "nonveg",
+    allergens: [],
+    allergiesUnknown: true,
+    budget: 500,
+    address: "Laxmi Nagar near metro station",
+  };
+
+  it("triggers one controlled broader restaurant search when multi-word 'chicken biryani' query returns 0 restaurants, and warns against claiming R093 serves it", async () => {
+    const capturedBodies: any[] = [];
+    let groqRound = 0;
+
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async (body: any) => {
+            groqRound++;
+            capturedBodies.push(body);
+            if (groqRound === 1) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: "tc_cb_search",
+                            function: {
+                              name: "search_restaurants",
+                              arguments: '{"city":"Delhi","query":"chicken biryani","available":true}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            if (groqRound === 2) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: "tc_r093_menu",
+                            function: {
+                              name: "get_menu",
+                              arguments: '{"restaurantId":"R093","query":"chicken biryani","diet":"nonveg","maxPrice":300}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        "Chicken biryani was not found at Biryani Express 93 (R093). Here are verified alternative Street Food dishes from R093.",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === "search_restaurants" && args.query === "chicken biryani") {
+        return {
+          ok: true,
+          text: "Found 0",
+          structuredContent: { total: 0, items: [] },
+        };
+      }
+      if (name === "search_restaurants" && !args.query) {
+        return {
+          ok: true,
+          text: "Found 1",
+          structuredContent: {
+            total: 1,
+            items: [
+              {
+                id: "R093",
+                name: "Biryani Express 93",
+                city: "Delhi",
+                cuisine: "Street Food",
+                rating: 3.8,
+                priceBand: 1,
+                isOpen: true,
+                openHours: "10:00-23:00",
+              },
+            ],
+          },
+        };
+      }
+      if (name === "get_menu" && args.restaurantId === "R093" && args.query === "chicken biryani") {
+        return {
+          ok: true,
+          text: "Loaded 0",
+          structuredContent: {
+            restaurant: { id: "R093", name: "Biryani Express 93", city: "Delhi", isOpen: true },
+            total: 0,
+            items: [],
+          },
+        };
+      }
+      // Query-less fallback on R093 returns Street Food alternatives
+      return {
+        ok: true,
+        text: "Loaded 1",
+        structuredContent: {
+          restaurant: { id: "R093", name: "Biryani Express 93", city: "Delhi", isOpen: true },
+          total: 1,
+          items: [
+            {
+              id: "D2301",
+              name: "Aloo Tikki Chaat",
+              price: 120,
+              vegType: "veg",
+              jainFriendly: false,
+              spiceLevel: 2,
+              prepMinutes: 10,
+              rating: 4.1,
+              allergens: ["gluten"],
+            },
+          ],
+        },
+      };
+    });
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Find chicken biryani in Delhi under ₹300" }],
+      user: nonvegDelhiUser,
+      memory: {},
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    // 1. Controlled broader restaurant search ran once without query
+    expect(callMcpTool).toHaveBeenCalledWith(
+      "search_restaurants",
+      expect.objectContaining({ city: "Delhi", available: true })
+    );
+    const broaderCalls = callMcpTool.mock.calls.filter(
+      (c) => c[0] === "search_restaurants" && !(c[1] as any).query
+    );
+    expect(broaderCalls).toHaveLength(1);
+
+    // 2. System prompt explicitly warns that restaurant names/search_restaurants are not dish evidence
+    const sysPrompt = String(capturedBodies[0].messages[0].content);
+    expect(sysPrompt).toContain("search_restaurants searches ONLY restaurant ID, name, and cuisine");
+    expect(sysPrompt).toContain("Never claim or imply a restaurant serves a requested dish unless get_menu returned that matching dish");
+
+    // 3. Automatic menu check ran once on R093 (duplicate in round 2 was prevented) and reported 0 matches
+    const r093MenuCalls = callMcpTool.mock.calls.filter(
+      (c) => c[0] === "get_menu" && (c[1] as any).restaurantId === "R093" && (c[1] as any).query === "chicken biryani"
+    );
+    expect(r093MenuCalls).toHaveLength(1);
+    const round3Messages = JSON.stringify(capturedBodies[2].messages);
+    expect(round3Messages).toContain("0 matching dishes were found");
+    expect(round3Messages).toContain("chicken biryani");
+
+    // 4. Saved nonveg preference remains untouched
+    expect(nonvegDelhiUser.diet).toBe("nonveg");
+  });
+
+  it("deterministic fallback labels alternative dishes explicitly when requested dish query was not found", async () => {
+    let groqCalls = 0;
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async () => {
+            groqCalls++;
+            if (groqCalls <= 4) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: `c_${groqCalls}`,
+                            function: {
+                              name: "get_menu",
+                              arguments: '{"restaurantId":"R093","query":"chicken biryani"}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            throw new Error("Tool choice is none, but model called a tool.");
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (_name: string, args: Record<string, unknown>) => {
+      if (args.query === "chicken biryani") {
+        return {
+          ok: true,
+          text: "Loaded 0",
+          structuredContent: {
+            restaurant: { id: "R093", name: "Biryani Express 93", city: "Delhi", isOpen: true },
+            total: 0,
+            items: [],
+          },
+        };
+      }
+      return {
+        ok: true,
+        text: "Loaded 1",
+        structuredContent: {
+          restaurant: { id: "R093", name: "Biryani Express 93", city: "Delhi", isOpen: true },
+          total: 1,
+          items: [
+            {
+              id: "D2301",
+              name: "Aloo Tikki Chaat",
+              price: 120,
+              vegType: "veg",
+              jainFriendly: false,
+              spiceLevel: 2,
+              prepMinutes: 10,
+              rating: 4.1,
+              allergens: ["gluten"],
+            },
+          ],
+        },
+      };
+    });
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Check R093 for chicken biryani" }],
+      user: nonvegDelhiUser,
+      memory: {},
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    const output = collectTokens(events);
+    expect(output).toContain("chicken biryani** was not found");
+    expect(output.toLowerCase()).toContain("alternative");
+    expect(output).toContain("Aloo Tikki Chaat");
+  });
+
+  it("still returns a genuinely matching chicken biryani dish when another restaurant actually serves it", async () => {
+    let groqRound = 0;
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async () => {
+            groqRound++;
+            if (groqRound === 1) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: "tc_r093_0",
+                            function: {
+                              name: "get_menu",
+                              arguments: '{"restaurantId":"R093","query":"chicken biryani"}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content: "Found **Chicken Biryani** (`D0999`, ₹260) at **Nizam Kitchen 50** (`R050`).",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const callMcpTool = vi.fn(async (_name: string, args: Record<string, unknown>) => {
+      if (args.restaurantId === "R050" && args.query === "chicken biryani") {
+        return {
+          ok: true,
+          text: "Loaded 1",
+          structuredContent: {
+            restaurant: { id: "R050", name: "Nizam Kitchen 50", city: "Delhi", isOpen: true },
+            total: 1,
+            items: [
+              {
+                id: "D0999",
+                name: "Chicken Biryani",
+                price: 260,
+                vegType: "nonveg",
+                jainFriendly: false,
+                spiceLevel: 3,
+                prepMinutes: 20,
+                rating: 4.7,
+                allergens: [],
+              },
+            ],
+          },
+        };
+      }
+      return {
+        ok: true,
+        text: "Loaded 0",
+        structuredContent: {
+          restaurant: { id: args.restaurantId, name: "Biryani Express 93", city: "Delhi", isOpen: true },
+          total: 0,
+          items: [],
+        },
+      };
+    });
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Find chicken biryani under ₹300" }],
+      user: nonvegDelhiUser,
+      memory: {
+        cachedRestaurants: [
+          { id: "R093", name: "Biryani Express 93", city: "Delhi", cuisine: "Street Food", rating: 3.8, priceBand: 1, isOpen: true, openHours: "10:00-23:00" },
+          { id: "R050", name: "Nizam Kitchen 50", city: "Delhi", cuisine: "North Indian", rating: 4.6, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+        ],
+      },
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    expect(callMcpTool).toHaveBeenCalledWith(
+      "get_menu",
+      expect.objectContaining({
+        restaurantId: "R050",
+        query: "chicken biryani",
+        diet: "nonveg",
+        maxPrice: 300,
+      })
+    );
+    const output = collectTokens(events);
+    expect(output).toContain("Chicken Biryani");
+    expect(output).toContain("Nizam Kitchen 50");
+  });
+
+  it("13-restaurant broader-search scenario: automatically checks actual menus with get_menu and blocks speculative claims like 'obvious choice' or 'likely to serve' for R093", async () => {
+    let groqRound = 0;
+    const mockClient: GroqClientLike = {
+      chat: {
+        completions: {
+          create: vi.fn(async () => {
+            groqRound++;
+            if (groqRound === 1) {
+              return makeChunkStream([
+                {
+                  choices: [
+                    {
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: "tc_cb_delhi",
+                            function: {
+                              name: "search_restaurants",
+                              arguments: '{"city":"Delhi","query":"chicken biryani","available":true}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              ]);
+            }
+            // Simulate Groq trying to emit speculative unverified claims on Round 2
+            return makeChunkStream([
+              {
+                choices: [
+                  {
+                    delta: {
+                      content:
+                        "Biryani Express 93 is the most obvious choice, and other Delhi restaurants are likely to serve biryani.",
+                    },
+                  },
+                ],
+              },
+            ]);
+          }),
+        },
+      },
+    };
+
+    const broaderRestaurants = [
+      { id: "R093", name: "Biryani Express 93", city: "Delhi", cuisine: "Street Food", rating: 3.8, priceBand: 1, isOpen: true, openHours: "10:00-23:00" },
+      { id: "R011", name: "Delhi Kitchen 11", city: "Delhi", cuisine: "North Indian", rating: 4.2, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+      { id: "R012", name: "Spice Route 12", city: "Delhi", cuisine: "Mughlai", rating: 4.1, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+      { id: "R013", name: "Royal Tandoor 13", city: "Delhi", cuisine: "North Indian", rating: 4.0, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+      { id: "R014", name: "Chaat Corner 14", city: "Delhi", cuisine: "Street Food", rating: 4.3, priceBand: 1, isOpen: true, openHours: "10:00-23:00" },
+      { id: "R015", name: "Curry House 15", city: "Delhi", cuisine: "North Indian", rating: 4.1, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+      { id: "R016", name: "Kebab Junction 16", city: "Delhi", cuisine: "North Indian", rating: 4.4, priceBand: 2, isOpen: true, openHours: "10:00-23:00" },
+      { id: "R017", name: "Dosa Plaza 17", city: "Delhi", cuisine: "South Indian", rating: 4.2, priceBand: 1, isOpen: true, openHours: "10:00-23:00" },
+    ];
+
+    const callMcpTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === "search_restaurants" && args.query === "chicken biryani") {
+        return {
+          ok: true,
+          text: "Found 0",
+          structuredContent: { total: 0, items: [] },
+        };
+      }
+      if (name === "search_restaurants" && !args.query) {
+        return {
+          ok: true,
+          text: "Found 13",
+          structuredContent: { total: 13, items: broaderRestaurants },
+        };
+      }
+      // Every get_menu call with query="chicken biryani" returns 0 items
+      return {
+        ok: true,
+        text: "Loaded 0",
+        structuredContent: {
+          restaurant: { id: args.restaurantId, name: String(args.restaurantId), city: "Delhi", isOpen: true },
+          total: 0,
+          items: [],
+        },
+      };
+    });
+
+    const provider = new GroqAiProvider({ apiKey: "gsk_test", client: mockClient });
+    const events: OrchestratorEvent[] = [];
+
+    await provider.runTurn({
+      messages: [{ role: "user", content: "Find chicken biryani in Delhi under ₹300" }],
+      user: nonvegDelhiUser,
+      memory: {},
+      callMcpTool,
+      emit: (e) => events.push(e),
+    });
+
+    // Automatically checked actual menus of all 8 broader open restaurants with dish query & constraints
+    const getMenuCalls = callMcpTool.mock.calls.filter((c) => c[0] === "get_menu");
+    expect(getMenuCalls).toHaveLength(8);
+    expect(getMenuCalls[0]?.[1]).toEqual(
+      expect.objectContaining({
+        restaurantId: "R093",
+        query: "chicken biryani",
+        diet: "nonveg",
+        maxPrice: 300,
+      })
+    );
+
+    // Speculative unverified claims were blocked and replaced with explicit verified no-match statement
+    const output = collectTokens(events);
+    expect(output.toLowerCase()).not.toContain("obvious choice");
+    expect(output.toLowerCase()).not.toContain("likely to serve");
+    expect(output).not.toContain("Biryani Express 93");
+    expect(output.toLowerCase()).toContain("no matching **chicken biryani** dishes were found");
+    expect(output).toContain("Delhi");
   });
 });

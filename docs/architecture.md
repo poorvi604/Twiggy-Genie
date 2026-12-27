@@ -7,12 +7,12 @@ Twiggy Genie separates conversational AI orchestration, MCP tool execution, busi
 ```mermaid
 flowchart TB
     subgraph Client["Browser (React / Next.js UI)"]
-        UI["ChatPanel + ToolActivityCard + CartPanel + ProfileModal"]
+        UI["Landing (/), Auth (/login, /signup), Dashboard (/dashboard), Orders (/orders), Profile (/profile), AI Chat (/chat)"]
     end
 
     subgraph WebBFF["apps/web (Next.js Server :3000)"]
         CHAT_API["POST /api/chat (SSE Stream)"]
-        REST_BFF["/api/profile, /api/cart, /api/orders/*"]
+        REST_BFF["/api/auth/*, /api/profile, /api/me/addresses/*, /api/cart, /api/orders/*"]
         ORCH["Orchestrator + GroqAiProvider + Safety Guards"]
         MCP_CLIENT["Official MCP SDK Client (StreamableHTTP)"]
         SESS["HTTP-Only Session Cookie (twiggy_session)"]

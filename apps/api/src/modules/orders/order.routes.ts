@@ -23,6 +23,7 @@ export function createOrderRouter(controller: OrderController, requireAuth: Requ
     controller.cancelOrder
   );
   router.post("/:id/simulate", validateParams(OrderIdParamsSchema), controller.simulateOrder);
+  router.post("/:id/reorder", validateParams(OrderIdParamsSchema), controller.reorderOrder);
 
   return router;
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ShoppingBag,
   Minus,
@@ -35,6 +35,27 @@ interface CartPanelProps {
   onCancelOrder: (orderId: string) => void;
 }
 
+export function resolveSyncedCartAddress(params: {
+  currentAddress: string;
+  prevDefaultAddress: string;
+  nextDefaultAddress: string;
+  addressDirty: boolean;
+}): { address: string; addressDirty: boolean } {
+  if (params.nextDefaultAddress !== params.prevDefaultAddress) {
+    if (!params.addressDirty || params.nextDefaultAddress.trim().length > 0) {
+      return { address: params.nextDefaultAddress, addressDirty: false };
+    }
+  }
+  if (!params.addressDirty) {
+    return { address: params.nextDefaultAddress, addressDirty: false };
+  }
+  return { address: params.currentAddress, addressDirty: true };
+}
+
+export function canSubmitCartPreview(address: string, actionBusy: boolean): boolean {
+  return !actionBusy && address.trim().length >= 5;
+}
+
 export function CartPanel({
   cart,
   orders,
@@ -53,8 +74,26 @@ export function CartPanel({
   onSimulateOrder,
   onCancelOrder,
 }: CartPanelProps) {
-  const [address, setAddress] = useState(defaultAddress || "12 MG Road, Bengaluru");
+  const [address, setAddress] = useState(defaultAddress);
+  const [addressDirty, setAddressDirty] = useState(false);
+  const prevDefaultRef = useRef(defaultAddress);
   const [highValueAck, setHighValueAck] = useState(false);
+
+  useEffect(() => {
+    const next = resolveSyncedCartAddress({
+      currentAddress: address,
+      prevDefaultAddress: prevDefaultRef.current,
+      nextDefaultAddress: defaultAddress,
+      addressDirty,
+    });
+    prevDefaultRef.current = defaultAddress;
+    if (next.address !== address) {
+      setAddress(next.address);
+    }
+    if (next.addressDirty !== addressDirty) {
+      setAddressDirty(next.addressDirty);
+    }
+  }, [defaultAddress, addressDirty, address]);
 
   const panelBody = (
     <aside className="flex h-full w-full flex-col border-l border-stone-200 bg-white sm:w-96">
@@ -154,7 +193,7 @@ export function CartPanel({
                       </p>
                       {item.allergens.length > 0 && (
                         <p className="mt-0.5 text-[10px] font-medium text-amber-700">
-                          Allergens: {item.allergens.join(", ")}
+                          Contains: {item.allergens.join(", ")}
                         </p>
                       )}
                     </div>
@@ -243,13 +282,16 @@ export function CartPanel({
                 <input
                   type="text"
                   value={address}
-                  onChange={(e) => setAddress(e.target.value)}
+                  onChange={(e) => {
+                    setAddressDirty(true);
+                    setAddress(e.target.value);
+                  }}
                   className="w-full rounded-lg border border-stone-300 px-3 py-1.5 text-xs focus:border-orange-500 focus:outline-none"
                   placeholder="Enter delivery address..."
                 />
                 <button
                   type="button"
-                  disabled={actionBusy || address.trim().length < 5}
+                  disabled={!canSubmitCartPreview(address, actionBusy)}
                   onClick={() => {
                     setHighValueAck(false);
                     onPreviewOrder(address.trim());

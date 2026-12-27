@@ -20,6 +20,27 @@ function asDietProfile(diet: string | null | undefined): DietProfile | undefined
   return undefined;
 }
 
+const DIET_STRICTNESS: Record<DietProfile, number> = {
+  nonveg: 0,
+  egg: 1,
+  veg: 2,
+  jain: 3,
+};
+
+/**
+ * Ensures a query/chat diet filter can tighten a user's saved dietary restriction
+ * (e.g. veg -> jain) but can NEVER relax it (e.g. veg -> nonveg).
+ */
+function resolveEffectiveDiet(
+  userDietRaw: string | null | undefined,
+  queryDiet?: DietProfile
+): DietProfile | undefined {
+  const userDiet = asDietProfile(userDietRaw);
+  if (!userDiet) return queryDiet;
+  if (!queryDiet) return userDiet;
+  return DIET_STRICTNESS[queryDiet] >= DIET_STRICTNESS[userDiet] ? queryDiet : userDiet;
+}
+
 export function serializeRestaurant(restaurant: Restaurant, env: AppEnv) {
   const availability = evaluateRestaurantAvailability(restaurant, env.enforceOpenHours);
   const injectionSignals = detectPromptInjectionSignals(restaurant.description);
@@ -55,6 +76,7 @@ export function serializeDish(
   options?: {
     diet?: DietProfile;
     excludedAllergens?: string[];
+    allergiesUnknown?: boolean;
     restaurant?: Restaurant;
     deliveryLat?: number;
     deliveryLng?: number;
@@ -95,6 +117,17 @@ export function serializeDish(
       )
     : null;
 
+  const allergenStatus = options?.allergiesUnknown
+    ? "UNKNOWN"
+    : excluded.length > 0
+      ? "EXCLUSIONS_ACTIVE"
+      : "CONFIRMED_NONE";
+  const safetyNote = options?.allergiesUnknown
+    ? "Allergy preferences have not been provided (UNKNOWN); missing or empty catalog allergen data must not be assumed allergen-free."
+    : allergenCheck.uncertain
+      ? "Allergen list is empty in the catalog; treat conservatively if you have severe allergies."
+      : undefined;
+
   return {
     id: dish.id,
     restaurantId: dish.restaurantId,
@@ -110,10 +143,9 @@ export function serializeDish(
     safety: {
       dietCompatible,
       allergenSafe: allergenCheck.safe,
+      allergenStatus,
       allergenCheck,
-      note: allergenCheck.uncertain
-        ? "Allergen list is empty in the catalog; treat conservatively if you have severe allergies."
-        : undefined,
+      note: safetyNote,
     },
   };
 }
@@ -140,13 +172,14 @@ export class RestaurantService {
     private readonly env: AppEnv
   ) {}
 
-  async searchRestaurants(query: ApiRestaurantSearchQuery) {
+  async searchRestaurants(query: ApiRestaurantSearchQuery, user?: User) {
     const maxPriceBand = query.maxPriceBand ?? query.budget;
     const minRating = query.minRating ?? query.rating;
     const isOpen = query.isOpen ?? query.available;
+    const effectiveCity = query.city ?? (!query.q ? user?.city ?? undefined : undefined);
 
     const where: Prisma.RestaurantWhereInput = {
-      ...(query.city ? { city: { equals: query.city, mode: "insensitive" } } : {}),
+      ...(effectiveCity ? { city: { equals: effectiveCity, mode: "insensitive" } } : {}),
       ...(query.cuisine ? { cuisine: { equals: query.cuisine, mode: "insensitive" } } : {}),
       ...(isOpen !== undefined ? { isOpen } : {}),
       ...(minRating !== undefined ? { rating: { gte: minRating } } : {}),
@@ -194,7 +227,7 @@ export class RestaurantService {
       throw new AppError(404, "NOT_FOUND", `Restaurant not found: ${restaurantId}`);
     }
 
-    const effectiveDiet = query.diet ?? asDietProfile(user?.diet);
+    const effectiveDiet = resolveEffectiveDiet(user?.diet, query.diet);
     const effectiveAllergens = normalizeAllergens([
       ...(query.excludeAllergens ?? []),
       ...(user?.allergens ?? []),
@@ -245,12 +278,14 @@ export class RestaurantService {
       appliedFilters: {
         diet: effectiveDiet ?? null,
         excludedAllergens: effectiveAllergens,
+        allergiesUnknown: Boolean(user?.allergiesUnknown),
       },
       total: filtered.length,
       items: filtered.map((d) =>
         serializeDish(d, {
           diet: effectiveDiet,
           excludedAllergens: effectiveAllergens,
+          allergiesUnknown: Boolean(user?.allergiesUnknown),
           restaurant,
           deliveryLat,
           deliveryLng,
@@ -260,23 +295,25 @@ export class RestaurantService {
   }
 
   async searchDishes(query: ApiDishSearchQuery, user?: User) {
-    const effectiveDiet = query.diet ?? asDietProfile(user?.diet);
+    const effectiveDiet = resolveEffectiveDiet(user?.diet, query.diet);
     const effectiveAllergens = normalizeAllergens([
       ...(query.excludeAllergens ?? []),
       ...(user?.allergens ?? []),
     ]);
     const isOpen = query.isOpen ?? query.available;
+    const effectiveCity = query.city ?? (!query.restaurantId ? user?.city ?? undefined : undefined);
+    const effectiveMaxPrice = query.maxPrice ?? user?.budget ?? undefined;
 
     const where: Prisma.DishWhereInput = {
       ...(query.restaurantId ? { restaurantId: query.restaurantId } : {}),
       ...(query.q ? { name: { contains: query.q, mode: "insensitive" } } : {}),
       ...(query.vegType ? { vegType: query.vegType } : {}),
       ...(query.jainOnly ? { jainFriendly: true, vegType: "veg" } : {}),
-      ...(query.minPrice !== undefined || query.maxPrice !== undefined
+      ...(query.minPrice !== undefined || effectiveMaxPrice !== undefined
         ? {
             price: {
               ...(query.minPrice !== undefined ? { gte: query.minPrice } : {}),
-              ...(query.maxPrice !== undefined ? { lte: query.maxPrice } : {}),
+              ...(effectiveMaxPrice !== undefined ? { lte: effectiveMaxPrice } : {}),
             },
           }
         : {}),
@@ -292,10 +329,10 @@ export class RestaurantService {
       ...(effectiveDiet === "jain" ? { jainFriendly: true, vegType: "veg" } : {}),
       ...(effectiveDiet === "veg" ? { vegType: "veg" } : {}),
       ...(effectiveDiet === "egg" ? { vegType: { in: ["veg", "egg"] } } : {}),
-      ...(query.city || isOpen !== undefined
+      ...(effectiveCity || isOpen !== undefined
         ? {
             restaurant: {
-              ...(query.city ? { city: { equals: query.city, mode: "insensitive" } } : {}),
+              ...(effectiveCity ? { city: { equals: effectiveCity, mode: "insensitive" } } : {}),
               ...(isOpen !== undefined ? { isOpen } : {}),
             },
           }
@@ -327,11 +364,14 @@ export class RestaurantService {
       appliedFilters: {
         diet: effectiveDiet ?? null,
         excludedAllergens: effectiveAllergens,
+        allergiesUnknown: Boolean(user?.allergiesUnknown),
+        maxPrice: effectiveMaxPrice ?? null,
       },
       items: page.map((d) => ({
         ...serializeDish(d, {
           diet: effectiveDiet,
           excludedAllergens: effectiveAllergens,
+          allergiesUnknown: Boolean(user?.allergiesUnknown),
           restaurant: d.restaurant,
           deliveryLat,
           deliveryLng,
@@ -354,6 +394,7 @@ export class RestaurantService {
       ...serializeDish(dish, {
         diet: asDietProfile(user?.diet),
         excludedAllergens: user?.allergens ?? [],
+        allergiesUnknown: Boolean(user?.allergiesUnknown),
         restaurant: dish.restaurant,
         deliveryLat: user?.lat ?? undefined,
         deliveryLng: user?.lng ?? undefined,

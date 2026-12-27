@@ -371,7 +371,7 @@ export class Phase5McpOrchestrator implements AiProvider {
 
       const lines = items.slice(0, 6).map(
         (d) =>
-          `- **${d.name}** (\`${d.id}\`) — ₹${d.price} · ${d.vegType}${d.jainFriendly ? " · Jain" : ""} · Spice ${d.spiceLevel}/5 · ${d.prepMinutes} min${d.allergens?.length ? ` · Allergens: ${d.allergens.join(", ")}` : ""}`
+          `- **${d.name}** (\`${d.id}\`) — ₹${d.price} · ${d.vegType}${d.jainFriendly ? " · Jain" : ""} · Spice ${d.spiceLevel}/5 · Prep time: ${d.prepMinutes} min · ${d.allergens?.length ? `Contains: ${d.allergens.join(", ")} (dish-level allergen info)` : "Allergen info incomplete in catalog (do not assume allergen-free)"}`
       );
       const closedNote = rest?.isOpen === false ? "\n\n⚠️ *Note: This restaurant is currently closed and cannot accept orders.*" : "";
       await streamText(

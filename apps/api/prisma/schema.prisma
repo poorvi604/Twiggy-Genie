@@ -96,27 +96,50 @@ model Dish {
 // ============================================================================
 
 model User {
-  id        String         @id @default(cuid())
-  email     String         @unique
-  name      String
-  city      String?
+  id               String         @id @default(cuid())
+  email            String         @unique
+  phone            String?        @unique
+  passwordHash     String?        @map("password_hash")
+  name             String
+  city             String?
   /// Optional dietary profile: veg | egg | nonveg | jain
-  diet      String?
+  diet             String?
   /// Optional excluded allergens list (always lowercase).
-  allergens String[]       @default([])
+  allergens        String[]       @default([])
+  /// True when the user skipped allergy selection (treated as UNKNOWN, not allergy-free).
+  allergiesUnknown Boolean        @default(true) @map("allergies_unknown")
   /// Optional budget preference in INR rupees.
-  budget    Int?
+  budget           Int?
   lat       Float?
   lng       Float?
   address   String?
   createdAt DateTime       @default(now()) @map("created_at")
   updatedAt DateTime       @updatedAt @map("updated_at")
 
-  cart     Cart?
-  orders   Order[]
-  previews OrderPreview[]
+  cart      Cart?
+  orders    Order[]
+  previews  OrderPreview[]
+  addresses CustomerAddress[]
 
   @@map("users")
+}
+
+model CustomerAddress {
+  id          String   @id @default(cuid())
+  userId      String   @map("user_id")
+  label       String   @default("Home")
+  addressLine String   @map("address_line")
+  city        String
+  lat         Float?
+  lng         Float?
+  isDefault   Boolean  @default(false) @map("is_default")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isDefault])
+  @@map("customer_addresses")
 }
 
 model Cart {

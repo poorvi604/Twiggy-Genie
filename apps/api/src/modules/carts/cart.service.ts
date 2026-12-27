@@ -96,6 +96,11 @@ export class CartService {
   ) {
     const excludedAllergens = normalizeAllergens(user.allergens ?? []);
     const warnings: string[] = [];
+    if (user.allergiesUnknown && cart.items.length > 0) {
+      warnings.push(
+        "Allergy preferences have not been provided (UNKNOWN). Do not assume dishes are allergen-free; verify ingredients before ordering."
+      );
+    }
 
     // Authoritative server-side subtotal computed exclusively from DB dish prices
     const items = cart.items.map((item) => {
@@ -145,22 +150,30 @@ export class CartService {
       itemCount: items.reduce((sum, i) => sum + i.quantity, 0),
       pricing,
       eta,
+      allergiesUnknown: user.allergiesUnknown,
       warnings,
       updatedAt: cart.updatedAt,
     };
   }
 
-  async addItem(user: User, input: AddCartItemInput) {
-    const dish = await this.prisma.dish.findUnique({
-      where: { id: input.dishId },
-      include: { restaurant: true },
-    });
-    if (!dish) {
-      throw new AppError(404, "NOT_FOUND", `Dish not found: ${input.dishId}`);
-    }
-
+  private assertDishSafeForUser(
+    dish: {
+      id: string;
+      name: string;
+      vegType: "veg" | "egg" | "nonveg";
+      jainFriendly: boolean;
+      allergens: string[];
+    },
+    restaurant: {
+      id: string;
+      name: string;
+      isOpen: boolean;
+      openHours: string;
+    },
+    user: User
+  ) {
     // 1. Restaurant availability gate (blocks is_open=false and closed open_hours)
-    assertRestaurantAcceptingOrders(dish.restaurant, this.env.enforceOpenHours);
+    assertRestaurantAcceptingOrders(restaurant, this.env.enforceOpenHours);
 
     // 2. Backend dietary restriction enforcement
     const userDiet = asDietProfile(user.diet);
@@ -187,6 +200,18 @@ export class CartService {
         { dishId: dish.id, allergenCheck }
       );
     }
+  }
+
+  async addItem(user: User, input: AddCartItemInput) {
+    const dish = await this.prisma.dish.findUnique({
+      where: { id: input.dishId },
+      include: { restaurant: true },
+    });
+    if (!dish) {
+      throw new AppError(404, "NOT_FOUND", `Dish not found: ${input.dishId}`);
+    }
+
+    this.assertDishSafeForUser(dish, dish.restaurant, user);
 
     // 4. Load or create user's cart
     const existingCart = await this.prisma.cart.findUnique({
@@ -251,7 +276,10 @@ export class CartService {
   async updateItemQuantity(user: User, dishId: string, quantity: number) {
     const cart = await this.prisma.cart.findUnique({
       where: { userId: user.id },
-      include: { items: true },
+      include: {
+        restaurant: true,
+        items: { include: { dish: true } },
+      },
     });
     if (!cart) {
       throw new AppError(404, "NOT_FOUND", `Dish ${dishId} is not in your cart`);
@@ -260,6 +288,11 @@ export class CartService {
     const existingItem = cart.items.find((i) => i.dishId === dishId);
     if (!existingItem) {
       throw new AppError(404, "NOT_FOUND", `Dish ${dishId} is not in your cart`);
+    }
+
+    // Always allow quantity=0 removal; revalidate safety & availability when quantity > 0.
+    if (quantity > 0 && cart.restaurant) {
+      this.assertDishSafeForUser(existingItem.dish, cart.restaurant, user);
     }
 
     await this.prisma.$transaction(async (tx) => {
