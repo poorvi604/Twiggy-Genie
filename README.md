@@ -23,6 +23,8 @@ Traditional food-ordering interfaces require users to manually navigate filters,
 - **Customer Dashboard (`/dashboard`) & Order History (`/orders`)**: Personalized overview, live order tracking, status simulation, eligible cancellation, and **Safe Reorder** (revalidates current menu/diet/allergens/prices into cart without auto-placing).
 - **Natural-Language AI Ordering (`/chat`)**: Multi-turn Groq streaming chat with visible MCP tool activity (`ToolActivityCard`), live cart editing, order preview, explicit confirmation, and `> ₹2,000` second confirmation.
 
+**Implementation Status**: Phases 1–6 (Commerce API, Prisma/Neon DB + 120 restaurants / 3,000 dishes, 8-tool MCP server, Genie Web App, Groq AI orchestration, Customer Auth, Profile/Address Book, Food-Safety Personalization, Dashboard/Orders/Safe Reorder, and regression hardening) are complete and verified by automated tests and production builds. The full 40-intent live Groq evaluation remains subject to Groq daily RPD limits (see Section 17).
+
 ## 4. Technology Stack
 
 - **Frontend (`apps/web`)**: Next.js 15, React 19, TypeScript, Tailwind CSS v4, Groq SDK (`groq-sdk`), MCP TypeScript SDK (`@modelcontextprotocol/sdk`)
@@ -87,10 +89,28 @@ Implemented in [`apps/api/prisma/schema.prisma`](apps/api/prisma/schema.prisma) 
 
 Use the provided example templates without committing any real `.env` or `.env.local` files (all ignored by `.gitignore`):
 
-- Root reference: [`.env.example`](.env.example)
-- Commerce API: `apps/api/.env.example` → copy to `apps/api/.env` (`DATABASE_URL`, `DIRECT_URL`, `API_PORT`, `INTERNAL_SERVICE_KEY`)
-- MCP Server: `apps/mcp/.env.example` → copy to `apps/mcp/.env` (`MCP_PORT`, `MCP_AUTH_TOKEN`, `COMMERCE_API_URL`, `ALLOWED_ORIGINS`)
-- Genie Web App: `apps/web/.env.example` → copy to `apps/web/.env.local` (`GROQ_API_KEY`, `GROQ_MODEL`, `COMMERCE_API_URL`, `MCP_SERVER_URL`, `NEXT_PUBLIC_APP_NAME`)
+- **Root reference**: [`.env.example`](.env.example)
+- **Commerce API (`apps/api/.env.example` → `apps/api/.env`)**:
+  - `DATABASE_URL` (required): Pooled Neon PostgreSQL connection string (`?sslmode=require&pgbouncer=true&connect_timeout=15&pool_timeout=20`)
+  - `DIRECT_URL` (required): Direct Neon PostgreSQL connection string for Prisma migrations
+  - `API_PORT` (defaults to `3001`; `PORT` takes precedence on Render)
+  - `INTERNAL_SERVICE_KEY` (required, `>= 12` chars)
+  - `TOKEN_SECRET` (optional; falls back to `INTERNAL_SERVICE_KEY`, must match `apps/mcp` if set)
+  - `TOKEN_TTL_SECONDS` (optional, defaults to `86400`)
+  - `CORS_ORIGINS` (comma-separated allowed origins, e.g. `http://localhost:3000`)
+  - `TAX_RATE_PERCENT` (optional, defaults to `0`), `DELIVERY_CHARGE_INR` (optional, defaults to `0`), `ENFORCE_OPEN_HOURS` (optional, defaults to `true`)
+- **MCP Server (`apps/mcp/.env.example` → `apps/mcp/.env`)**:
+  - `MCP_PORT` (defaults to `3002`; `PORT` takes precedence on Render)
+  - `COMMERCE_API_URL` (e.g. `http://localhost:3001`)
+  - `INTERNAL_SERVICE_KEY` / `TOKEN_SECRET` (must match `apps/api` to verify Bearer JWTs)
+  - `ALLOWED_ORIGINS` (e.g. `http://localhost:3000`), `COMMERCE_TIMEOUT_MS` (optional, defaults to `10000`)
+- **Genie Web App (`apps/web/.env.example` → `apps/web/.env.local`)**:
+  - `NEXT_PUBLIC_APP_NAME` (`Twiggy Genie`)
+  - `COMMERCE_API_URL` (server-side only, e.g. `http://localhost:3001`)
+  - `MCP_SERVER_URL` (server-side only, e.g. `http://localhost:3002/mcp`)
+  - `GROQ_API_KEY` (required server-side only; never exposed to browser JS)
+  - `GROQ_MODEL` (optional, defaults to `openai/gpt-oss-120b`)
+  - `GROQ_INPUT_COST_PER_1M`, `GROQ_OUTPUT_COST_PER_1M` (optional Phase 7 evaluation cost rates)
 
 ## 10. Database Migration & Seed Instructions
 
@@ -100,6 +120,12 @@ npm run build:shared
 npm run db:generate
 npm run db:migrate
 npm run db:seed
+```
+
+For production/Neon deployments with existing data, apply pending migrations non-destructively using:
+
+```powershell
+npm run db:migrate:deploy --workspace=@twiggy/api
 ```
 
 `seed.ts` validates `data/restaurants.json` (`120` rows) and `data/dishes.json` (`3,000` rows) and inserts them idempotently with `skipDuplicates: true`.
@@ -167,11 +193,33 @@ npm run eval:all -- --delay-ms 4000
 ```
 
 **Verified Status (Reported Honestly):**
-- **Automated unit/integration tests**: All workspace & evaluation assertion tests pass (`npm run test`).
+- **Automated unit & integration tests (`npm test`)**: **157 / 157 passed** across all workspaces and evaluation assertions:
+  - `@twiggy/shared`: 15/15 passed
+  - `@twiggy/api`: 35/35 passed
+  - `@twiggy/mcp`: 5/5 passed
+  - `@twiggy/web`: 89/89 passed
+  - `test:eval` (`scripts/eval/assertions.test.ts`): 13/13 passed
+- **Typecheck & Production Build**: `npm run typecheck` and `npm run build` both pass across all workspaces (exit code `0`).
 - **Previous 3-intent live evaluation**: **3 / 3 passed**.
-- **Latest 40-intent live evaluation** (`docs/eval-report.md`): stopped early as **`RATE_LIMITED`** after **1 / 40** intents due to Groq daily request quota exhaustion (`RATE_LIMIT_RPD`: `Limit 100, Used 100` on `openai/gpt-oss-120b`). A full 40/40 live run remains incomplete until Groq RPD quota resets or a higher-RPD model is configured.
+- **Latest 40-intent live evaluation** (`docs/eval-report.md`): stopped early as **`RATE_LIMITED`** after **1 / 40** intents due to Groq daily request quota exhaustion (`RATE_LIMIT_RPD`: `Limit 100, Used 100` on `openai/gpt-oss-120b`). A full 25/40 or 40/40 live run remains outstanding until Groq RPD quota resets or a higher-RPD model is configured.
 
-## 17. Automated Testing, Build & Deployment
+## 17. Live Deployment URLs & Evaluator Access
+
+### Deployment Endpoints
+Twiggy Genie is configured for **Vercel** (`apps/web`), **Render** (`apps/api` and `apps/mcp`), and **Neon** (PostgreSQL). See [docs/deployment-guide.md](docs/deployment-guide.md) for full setup:
+
+| Service | Local URL | Production Endpoint Pattern |
+| :--- | :--- | :--- |
+| Genie Web App (`apps/web`) | `http://localhost:3000` | `https://<your-web-app>.vercel.app` |
+| Commerce API (`apps/api`) | `http://localhost:3001` | `https://<your-api-service>.onrender.com` |
+| MCP Server (`apps/mcp`) | `http://localhost:3002/mcp` | `https://<your-mcp-service>.onrender.com/mcp` |
+
+### Safe Evaluator Login & Registration
+- **No personal or hardcoded demo credentials** are stored or published in this repository (`seed.ts` seeds only the 120 restaurants and 3,000 dishes).
+- **Web App Evaluation**: Open `/signup` to register a fresh isolated evaluator account (full name, phone, password, delivery address, supported city, plus optional diet/allergies/budget), then sign in via `/login`. Alternatively, opening `/chat` without signing in provisions an isolated guest session via `POST /api/eval/token`.
+- **MCP / API Evaluation**: Call `POST /api/eval/token` with `{ "profile": { "diet": "veg", "allergens": [], "city": "Delhi", "budget": 500 } }` to receive a fresh isolated Bearer JWT for `/mcp` and `/api/*`.
+
+## 18. Automated Testing, Build & Deployment
 
 ```powershell
 npm run typecheck
@@ -181,12 +229,22 @@ npm run build
 
 For production deployment (GitHub + Neon + Render + Vercel), see [docs/deployment-guide.md](docs/deployment-guide.md).
 
-## 18. Browser Demonstration
+## 19. Browser Demonstration
 
 Follow the step-by-step walkthrough in [docs/demo-guide.md](docs/demo-guide.md) to demonstrate profile setup, natural-language search, menu viewing, cart edits, order preview, explicit confirmation, negative-confirmation safety, tracking, and cancellation.
 
-## 19. Known Limitations & Future Enhancements
+## 20. AI Usage Log
+
+- **Provider & SDK**: Groq API via the official `groq-sdk` (`apps/web/src/lib/ai/groq-provider.ts`).
+- **Model Usage**: Configured via `GROQ_MODEL` (defaults to `openai/gpt-oss-120b`; supports other Groq tool-calling models such as `llama-3.3-70b-versatile`).
+- **MCP Tool Calling**: Groq function/tool calling dispatches strictly to the 8 authenticated Streamable HTTP MCP tools at `/mcp` (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`). Verbose JSON schema descriptions are stripped before sending to Groq to reduce prompt tokens without weakening backend Zod validation.
+- **AI vs. Backend Responsibilities**:
+  - **AI (Groq + Orchestrator)**: Natural-language understanding, extracting temporary search constraints, multi-turn tool selection, deterministic continuation for `"Show me more"` and zero-result broader searches, and grounded response summarization.
+  - **Backend (Commerce API + MCP)**: Authoritatively enforces dietary compatibility, 3-state allergen safety (`UNKNOWN`, `CONFIRMED_NONE`, `EXCLUSIONS_ACTIVE`), server-side pricing, restaurant availability, prompt-injection fencing, and explicit + `> ₹2,000` order confirmation gates.
+- **Rate-Limit Limitations & Mitigations**: On-demand Groq limits (`8,000` TPM and `100` RPD on `openai/gpt-oss-120b`) constrain rapid multi-turn evaluation runs. Mitigations include compact tool-result serialization, `maxRetries: 0` with header-aware backoff for TPM/RPM/413 errors, and immediate early-stop on `RATE_LIMIT_RPD` / `RATE_LIMIT_TPD` exhaustion.
+
+## 21. Known Limitations & Future Enhancements
 
 - **Groq On-Demand Quota**: Free/on-demand RPD (100 req/day) and TPM (8,000 TPM) limits on `openai/gpt-oss-120b` constrain back-to-back 40-intent evaluation runs.
 - **Coordinate-Based ETA**: Delivery ETA is only computed when `deliveryLat` and `deliveryLng` are supplied (never invented from prep time alone).
-- **Future Enhancements**: Persistent user login/OAuth, multi-restaurant split carts, and real-time WebSocket order updates.
+- **Future Enhancements**: OAuth social sign-in, multi-restaurant split carts, and real-time WebSocket order updates.
